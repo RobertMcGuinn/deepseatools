@@ -1,0 +1,186 @@
+---
+title: "Dataset Ingestion & QA Log"
+date: "`r Sys.Date()`"
+output: html_document
+params:
+  local_filename: "2025_MCMI_Coral_Sponge_records.csv"
+  date_received: 20261110
+  received_from: "Anne Simpson <Anne.Simpson@maine.gov>"
+  dataset_prefix: "pass2_test"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+
+library(tidyverse)
+library(googledrive)
+library(httr)
+library(jsonlite)
+library(readr)
+library(readxl)
+
+# Static configuration
+redmine_project_id <- "qa"
+redmine_tracker_id <- 28
+redmine_target_version_id <- 423
+redmine_base_url <- "https://vlab.noaa.gov/redmine"
+redmine_api_key <- Sys.getenv("REDMINE_KEY")
+google_parent_folder_id <- "0B9c2c_XdhpFBfkFiQkxxZGlTeEEya3g3QkpsVTVqeGRPSjZqVEZDVkI0M1ZteU43eC1tN1E"
+
+# Resolve paths relative to the script location
+indata_dir <- file.path(dirname(getwd()), "indata")
+local_filepath <- file.path(indata_dir, params$local_filename)
+
+# Temporary state file tied to this specific input file
+state_file <- file.path(tempdir(), paste0(tools::file_path_sans_ext(params$local_filename), "_state.rds"))
+initial_name <- tools::file_path_sans_ext(params$local_filename)
+
+# Determine whether we are in Pass 1 (Inspection) or Pass 2 (Finalization)
+ready_to_finalize <- nzchar(trimws(params$dataset_prefix))
+```
+
+## 1. Ingestion Metadata
+
+**Log Entry:** On **`r params$date_received`**, the file **`r params$local_filename`** was received from **`r params$received_from`**.
+
+```{r show-params}
+# Record exact YAML parameters into the HTML archive
+str(params)
+```
+
+---
+
+## 2. Pass 1: Stage Drive Folders, Redmine Ticket & Raw Upload
+
+```{r stage-resources}
+drive_auth(cache = ".secrets", email = "robert.mcguinn@noaa.gov")
+
+if (file.exists(state_file)) {
+  # Reuse existing IDs if we already ran Pass 1
+  state <- readRDS(state_file)
+  new_folder <- state$new_folder
+  folder_original <- state$folder_original
+  new_issue_id <- state$new_issue_id
+  drive_url <- state$drive_url
+  
+  cat("Loaded existing staging state. Redmine Issue ID:", new_issue_id, "\n")
+  
+} else {
+  # 1. Create Google Drive folders
+  new_folder <- drive_mkdir(name = initial_name, path = as_id(google_parent_folder_id))
+  folder_original <- drive_mkdir(name = "original", path = new_folder)
+  drive_mkdir(name = "current", path = new_folder)
+  drive_url <- paste0("https://drive.google.com/drive/folders/", new_folder$id)
+  
+  # 2. Create Redmine Issue
+  markdown_description <- paste0(
+    "Date received: ", params$date_received, "\n",
+    "Submitted by: ", params$received_from, "\n",
+    "Drive Folder: ", drive_url
+  )
+  
+  issue_payload <- list(issue = list(
+    project_id = redmine_project_id, tracker_id = redmine_tracker_id,
+    fixed_version_id = redmine_target_version_id, subject = initial_name,
+    description = markdown_description
+  ))
+  
+  response <- POST(
+    url = paste0(redmine_base_url, "/issues.json"),
+    add_headers("X-Redmine-API-Key" = redmine_api_key),
+    body = issue_payload, encode = "json"
+  )
+  
+  raw_text <- content(response, "text", encoding = "UTF-8")
+  new_issue <- jsonlite::fromJSON(raw_text)
+  
+  # Failsafe ID extraction
+  if ("issue" %in% names(new_issue) && "id" %in% names(new_issue$issue)) {
+    new_issue_id <- as.character(new_issue$issue$id)
+  } else {
+    match_str <- regmatches(raw_text, regexpr('"id":\\s*[0-9]+', raw_text))
+    new_issue_id <- gsub("[^0-9]", "", match_str)
+  }
+  
+  ticket_url <- paste0(redmine_base_url, "/issues/", new_issue_id)
+  
+  # 3. Upload Redmine link and Raw Data
+  temp_doc <- tempfile(fileext = ".txt")
+  writeLines(c(paste("Dataset:", initial_name), "Redmine Ticket:", ticket_url), temp_doc)
+  drive_upload(media = temp_doc, path = new_folder, name = "redmine_link", type = "document")
+  drive_upload(media = local_filepath, path = folder_original, name = params$local_filename)
+  
+  # 4. Save state
+  saveRDS(list(new_folder = new_folder, folder_original = folder_original, 
+               new_issue_id = new_issue_id, drive_url = drive_url, ticket_url = ticket_url), 
+          state_file)
+  
+  cat("Created new Redmine Issue ID:", new_issue_id, "\n")
+}
+```
+
+---
+
+## 3. Manual Inspection & Data Profile
+
+```{r inspect-data}
+if (grepl("\\.tsv$|\\.txt$", params$local_filename, ignore.case = TRUE)) {
+  sub <- read_tsv(local_filepath)
+} else if (grepl("\\.csv$", params$local_filename, ignore.case = TRUE)) {
+  sub <- read_csv(local_filepath)
+} else {
+  sub <- read_excel(local_filepath)
+}
+
+cat("Dimensions:", nrow(sub), "rows x", ncol(sub), "columns\n\n")
+
+if ("ObservationDate" %in% names(sub)) print(table(sub$ObservationDate, useNA = "ifany"))
+if ("Vessel" %in% names(sub)) print(table(sub$Vessel, useNA = "ifany"))
+if ("SurveyID" %in% names(sub)) print(table(sub$SurveyID, useNA = "ifany"))
+if ("DatasetID" %in% names(sub)) {
+  sub %>% filter(grepl("MCMI", DatasetID)) %>% pull(DatasetID) %>% unique() %>% print()
+}
+```
+
+> **Next Step (If `dataset_prefix` is still blank):** Review the summary tables above, enter your chosen prefix into `dataset_prefix:` in the YAML header at the top of this file, and click **Render/Knit** again to execute Section 4.
+
+---
+
+## 4. Pass 2: Rename, Populate Checklists & Finalize
+
+```{r finalize-pipeline, eval=ready_to_finalize}
+updated_name <- paste0(trimws(params$dataset_prefix), "_", new_issue_id)
+cat("Final Standardized Name:", updated_name, "\n")
+
+# 1. Rename Google Drive Folder
+renamed_folder <- drive_rename(file = new_folder, name = updated_name)
+
+# 2. Rename Redmine Issue
+issue_url <- paste0(redmine_base_url, "/issues/", new_issue_id, ".json")
+PUT(url = issue_url, add_headers("X-Redmine-API-Key" = redmine_api_key),
+    body = list(issue = list(subject = updated_name)), encode = "json")
+
+# 3. Add Checklists
+checklist_items <- c(
+  "mcguinn: log dataset", "sallis: initial conformation",
+  "sallis: download and host images if available",
+  paste("sallis: set AccessionID and file name to:", updated_name),
+  paste("sallis: set DatasetID to:", params$dataset_prefix)
+)
+
+for (item in checklist_items) {
+  POST(url = paste0(redmine_base_url, "/issues/", new_issue_id, "/checklists.json"),
+       add_headers("X-Redmine-API-Key" = redmine_api_key),
+       body = list(checklist = list(subject = item, is_done = 0)), encode = "json")
+}
+
+# 4. Add Comment
+comment_text <- paste("Automated update: Data inspected. Standardized name:", updated_name)
+PUT(url = issue_url, add_headers("X-Redmine-API-Key" = redmine_api_key),
+    body = list(issue = list(notes = comment_text)), encode = "json")
+
+cat("SUCCESS: Pipeline Finalized.\n")
+
+# Clean up temp state
+if (file.exists(state_file)) unlink(state_file)
+```
