@@ -3,10 +3,10 @@ title: "Dataset Ingestion & QA Log"
 date: "`r Sys.Date()`"
 output: html_document
 params:
-  local_filename: "2025_MCMI_Coral_Sponge_records.csv"
-  date_received: 20261110
-  received_from: "Anne Simpson <Anne.Simpson@maine.gov>"
-  dataset_prefix: "pass2_test"
+  local_filename: "2026_Q3-NewRecords.xlsx"
+  date_received: 20260415
+  received_from: "Thomas Hourigan <hourigantf@gmail.com>"
+  dataset_prefix: "20260415_New_Records_THourigan"
 ---
 
 ```{r setup, include=FALSE}
@@ -106,7 +106,7 @@ if (file.exists(state_file)) {
   
   # 3. Upload Redmine link and Raw Data
   temp_doc <- tempfile(fileext = ".txt")
-  writeLines(c(paste("Dataset:", initial_name), "Redmine Ticket:", ticket_url), temp_doc)
+  writeLines(c("Redmine Ticket:", ticket_url), temp_doc)
   drive_upload(media = temp_doc, path = new_folder, name = "redmine_link", type = "document")
   drive_upload(media = local_filepath, path = folder_original, name = params$local_filename)
   
