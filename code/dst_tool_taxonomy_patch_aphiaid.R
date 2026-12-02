@@ -9,10 +9,11 @@
 library(tidyverse)
 library(worrms)
 library(googledrive)
+library(stringr)
 
 ##### run parameters #####
 ## put in the URL for the "current" folder where this zip file lives.
-folder_url <- "https://drive.google.com/drive/folders/1fA6NR803-Wls0piTpjudG_bKOty-VD4B?usp=drive_link"
+folder_url <- "https://drive.google.com/drive/folders/18UPfTung60-Q2Lld-yo2EaQTIZ8CwaLD"
 current_filename <- "dst_tool_taxonomy_patch_aphiaid.R" ## include '.R'
 
 ##### authorizations #####
@@ -58,7 +59,55 @@ if (length(csv_matches) == 0) {
 sub <- read_csv(csv_matches[1], show_col_types = FALSE) |>
   as.data.frame()
 dim(sub)
+##### check for AphiaID; if none found, populate from ScientificName via WoRMS #####
+if ("AphiaID" %notin% names(sub)) {
+  sub$AphiaID <- NA_integer_
+}
 
+if (!any(!is.na(sub$AphiaID) & sub$AphiaID != -999)) {
+  message("No valid AphiaIDs found. Fetching AphiaIDs from WoRMS using 'ScientificName'...")
+
+  unique_names <- sub$ScientificName[!is.na(sub$ScientificName) & nzchar(trimws(sub$ScientificName))] |>
+    as.character() |>
+    trimws() |>
+    unique()
+
+  name_batches <- split(unique_names, ceiling(seq_along(unique_names) / 50))
+
+  name_lookup <- purrr::map(name_batches, \(b) {
+    res_list <- tryCatch(
+      wm_records_names(name = b, marine_only = TRUE),
+      error = \(e) replicate(length(b), NULL, simplify = FALSE)
+    )
+
+    purrr::map2(b, res_list, \(nm, df) {
+      if (is.null(df) || !is.data.frame(df) || nrow(df) == 0 || all(is.na(df$AphiaID))) {
+        return(tibble(lookup_name = nm, fetched_AphiaID = NA_integer_))
+      }
+      best_id <- df |>
+        filter(!is.na(AphiaID)) |>
+        arrange(
+          desc(coalesce(kingdom == "Animalia", FALSE)),
+          desc(coalesce(tolower(scientificname) == tolower(nm), FALSE)),
+          desc(coalesce(status == "accepted", FALSE)),
+          AphiaID
+        ) |>
+        slice(1) |>
+        pull(AphiaID) |>
+        as.integer()
+
+      tibble(lookup_name = nm, fetched_AphiaID = best_id)
+    }) |>
+      bind_rows()
+  }) |>
+    bind_rows()
+
+  sub <- sub |>
+    mutate(.clean_name = trimws(as.character(ScientificName))) |>
+    left_join(name_lookup, by = c(".clean_name" = "lookup_name")) |>
+    mutate(AphiaID = fetched_AphiaID) |>
+    select(-.clean_name, -fetched_AphiaID)
+}
 ##### extract clean incoming AphiaIDs #####
 incoming_ids <- sub$AphiaID[!is.na(sub$AphiaID) & sub$AphiaID != -999] |>
   as.integer() |>
@@ -139,6 +188,8 @@ synonyms <- purrr::map(valid_ids, \(id) {
 }) |>
   bind_rows(tibble(AphiaID = integer(), synonyms_list = character()), ... = _)
 
+##### ----- end of API calls ----- #####
+
 ##### assemble valid taxonomy lookup table #####
 valid_taxonomy <- species_list |>
   left_join(classification, by = join_by(AphiaID), suffix = c("_rec", "")) |>
@@ -197,9 +248,14 @@ for (col in c("VernacularNameCategory", "IdentificationComments")) {
 }
 
 ##### apply taxonomic filter #####
+
+##### apply taxonomic filter #####
 sub_enhanced_filter <- sub_enhanced |>
   filter(
-    Subphylum == "Vertebrata" | Phylum %in% c("Cnidaria", "Porifera"),
+    Subphylum == "Vertebrata" |
+      Phylum %in% c("Cnidaria", "Porifera") |
+      Family == "Halosauridae" |
+      Genus %in% c("Halosaurus", "Aldrovandia", "Halosauropsis"),
     Class %notin% c("Scyphozoa", "Thaliacea", "Ascidiacea"),
     Family %notin% c("Acroporidae", "Poritidae"),
     Genus %notin% c("Pocillopora"),
@@ -214,7 +270,9 @@ sub_enhanced_filter <- sub_enhanced |>
         "Solanderia", "Janaria", "Hydrocorella", "Hydrodendron"
       ) |
       Phylum %in% c("Chordata", "Porifera") |
-      ScientificName == "Octocorallia"
+      ScientificName == "Octocorallia" |
+      Family == "Halosauridae" |
+      Genus %in% c("Halosaurus", "Aldrovandia", "Halosauropsis")
   )
 
 ##### assign VernacularNameCategory (ordered specific -> broad) #####
@@ -246,7 +304,7 @@ stoloniferan_genera <- c(
 
 cup_coral_families <- c(
   "Micrabaciidae", "Flabellidae", "Turbinoliidae", "Astrangiidae",
-  "Rhizangiidae", "Anthemiphylliidae"
+  "Rhizangiidae", "Anthemiphylliidae", 'Deltocyathidae'
 )
 
 cup_coral_genera <- c(
@@ -268,7 +326,8 @@ sub_enhanced2 <- sub_enhanced_filter |>
       VernacularNameCategory,
       case_when(
         # 1. Exact high-rank / insufficient resolution identifications
-        ScientificName %in% c("Octocorallia", "Octocorallia incertae sedis", "Scleralcyonacea") ~ "insufficient taxonomic resolution",
+        ScientificName %in% c("Octocorallia") ~ "octocorallia (unspecified)",
+        ScientificName %in% c("Scleralcyonacea") ~ "scleralcyonacea (unspecified)",
         ScientificName == "Porifera" ~ "sponge (unspecified)",
         TaxonRank == "Order" & Order == "Alcyonacea" ~ "alcyonacean (unspecified)",
         TaxonRank == "Order" & Order == "Scleractinia" ~ "stony coral (unspecified)",
@@ -385,6 +444,8 @@ tax_changes <- sub |>
     sub_ScientificName = ScientificName,
     sub_AphiaID = AphiaID
   ) |>
+  mutate(sub_AphiaID = as.integer(sub_AphiaID)) |>
+  distinct() |>
   inner_join(
     taxonomy_patch |>
       select(
@@ -393,18 +454,35 @@ tax_changes <- sub |>
         patch_ScientificName = ScientificName,
         patch_AphiaID = AphiaID,
         patch_Genus = Genus
-      ),
+      ) |>
+      mutate(patch_AphiaID = as.integer(patch_AphiaID)) |>
+      distinct(),
     by = join_by(CatalogNumber)
   ) |>
   mutate(
-    sub_AphiaID = as.integer(sub_AphiaID),
-    patch_AphiaID = as.integer(patch_AphiaID),
-    sci_changed = coalesce(sub_ScientificName != patch_ScientificName, xor(is.na(sub_ScientificName), is.na(patch_ScientificName))),
-    aphia_changed = coalesce(sub_AphiaID != patch_AphiaID, xor(is.na(sub_AphiaID), is.na(patch_AphiaID)))
+    sci_changed = coalesce(
+      sub_ScientificName != patch_ScientificName,
+      xor(is.na(sub_ScientificName), is.na(patch_ScientificName))
+    ),
+    aphia_changed = coalesce(
+      sub_AphiaID != patch_AphiaID,
+      xor(is.na(sub_AphiaID), is.na(patch_AphiaID))
+    )
   ) |>
-  filter(sci_changed | aphia_changed)
+  filter(sci_changed | aphia_changed) |>
+  distinct(
+    sub_ScientificName,
+    sub_AphiaID,
+    patch_VerbatimScientificName,
+    patch_ScientificName,
+    patch_AphiaID,
+    patch_Genus,
+    sci_changed,
+    aphia_changed,
+    .keep_all = TRUE
+  )
 
-message("\nRows with ScientificName or AphiaID changes: ", nrow(tax_changes))
+message("\nDistinct rows with ScientificName or AphiaID changes: ", nrow(tax_changes))
 if (nrow(tax_changes) > 0) {
   if (interactive()) {
     View(tax_changes)
@@ -439,12 +517,33 @@ if (nrow(unassigned_cat) > 0) {
   }
 }
 
+##### QA check: check sub where it has NA for ScientificName #####
+library(dplyr)
+
+missing_sci <- sub |>
+  filter(is.na(ScientificName) | trimws(ScientificName) == "")
+
+# AphiaID values for rows where ScientificName is missing
+missing_sci |>
+  pull(AphiaID)
+
+# Report whether any matching AphiaID is NA or -999
+any_bad_aphia <- any(is.na(missing_sci$AphiaID) | missing_sci$AphiaID == -999)
+any_bad_aphia
+
+# Detailed breakdown of any NA or -999 AphiaID values
+missing_sci |>
+  filter(is.na(AphiaID) | AphiaID == -999) |>
+  count(AphiaID, name = "n")
+
 ##### export taxonomy_patch as UTF-8 CSV and upload to Google Drive #####
-out_dir <- file.path(getwd(), "outdata")
-dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+patch_dir <- file.path(getwd(), "indata")
+if (!dir.exists(patch_dir)) {
+  stop("Expected existing 'indata' directory not found at: ", patch_dir)
+}
 
 base_name <- tools::file_path_sans_ext(basename(csv_matches[1]))
-patch_csv_path <- file.path(out_dir, paste0(base_name, "_taxonomy_patch.csv"))
+patch_csv_path <- file.path(patch_dir, paste0(base_name, "_taxonomy_patch.csv"))
 
 ## write_csv() writes UTF-8 by default; UTF-8 handles non-ASCII vernaculars,
 ## authorities, and synonyms cleanly across R, Python, and spreadsheets.
@@ -455,3 +554,5 @@ uploaded_file <- googledrive::drive_put(
   path  = googledrive::as_id(folder_url),
   name  = basename(patch_csv_path)
 )
+
+View(taxonomy_patch)

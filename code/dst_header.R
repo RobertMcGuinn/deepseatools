@@ -16,8 +16,7 @@ issuenumber <- filename
 redmine_link <- paste(redmine_path, issuenumber, sep = '')
 # browseURL(redmine_link)
 
-
 ##### packages #####
 library(tidyverse)
 
-##### section
+##### run
