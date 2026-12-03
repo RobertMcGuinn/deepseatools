@@ -1,0 +1,1115 @@
+---
+title: "Accession QA Report"
+author: "NOAA-NMFS-OHC-DSCRTP: Robert.McGuinn@NOAA.gov"
+date: "Date of report: `r Sys.Date()`"
+output: word_document
+always_allow_html: true
+params:
+  accession_id: 
+  drive_folder: 
+  data_dir: "C:/rworking/deepseatools/indata"
+  schema_sheet_id: "1YDskzxY8OF-34Q8aI04tZvlRbhGZqBSysuie39kYHoI"
+  crm_threshold: 30
+  other_threshold: 60
+  shallow_threshold: 30
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,
+  message = FALSE,
+  warning = FALSE,
+  fig.width = 7,
+  fig.height = 3.5,
+  dpi = 300,
+  fig.align = "left"
+)
+```
+
+```{r load_packs}
+library(tidyverse)
+library(knitr)
+library(flextable)
+library(sf)
+library(maps)
+library(googledrive)
+library(googlesheets4)
+library(leaflet)
+library(RColorBrewer)
+
+# Optional: reuse cached OAuth token non-interactively during Knit
+# options(gargle_oauth_email = TRUE)
+
+if (requireNamespace("extrafont", quietly = TRUE)) {
+  suppressMessages(extrafont::loadfonts(quiet = TRUE))
+}
+
+# Use Cambria when registered on the host OS, otherwise fall back safely to serif
+available_fonts <- tryCatch(
+  c(
+    if (.Platform$OS.type == "windows") names(grDevices::windowsFonts()) else character(0),
+    if (requireNamespace("extrafont", quietly = TRUE)) extrafont::fonts() else character(0)
+  ),
+  error = function(e) character(0)
+)
+plot_font <- if ("Cambria" %in% available_fonts) "Cambria" else "serif"
+```
+
+```{r helpers}
+# Helper functions for sentinel/NA cleaning and safe summary statistics
+is_valid_char <- function(x) {
+  x_chr <- trimws(as.character(x))
+  !is.na(x_chr) & x_chr != "" & x_chr != "NA" & x_chr != "-999"
+}
+
+clean_num <- function(x, sentinel = -999) {
+  val <- suppressWarnings(as.numeric(as.character(x)))
+  ifelse(is.na(val) | val == sentinel, NA_real_, val)
+}
+
+safe_min <- function(x, digits = NULL) {
+  x <- x[!is.na(x)]
+  if (length(x) == 0) return(NA_real_)
+  res <- min(x)
+  if (!is.null(digits)) round(res, digits) else res
+}
+
+safe_median <- function(x, digits = NULL) {
+  x <- x[!is.na(x)]
+  if (length(x) == 0) return(NA_real_)
+  res <- stats::median(x)
+  if (!is.null(digits)) round(res, digits) else res
+}
+
+safe_max <- function(x, digits = NULL) {
+  x <- x[!is.na(x)]
+  if (length(x) == 0) return(NA_real_)
+  res <- max(x)
+  if (!is.null(digits)) round(res, digits) else res
+}
+
+style_qa_flextable <- function(df, num_cols = NULL) {
+  ft <- flextable(df) |>
+    theme_zebra() |>
+    font(fontname = "Cambria", part = "all") |>
+    fontsize(size = 7, part = "all")
+
+  if (!is.null(num_cols)) {
+    ft <- colformat_num(ft, j = num_cols, digits = 0, big.mark = ",", na_str = "NA")
+  }
+  ft
+}
+```
+
+```{r load_NDB, cache=TRUE, cache.lazy=FALSE}
+source('dst_tool_load_current_ndb.R')
+```
+
+```{r data_and_subset}
+acc_id_clean <- sub("\\.(zip|csv)$", "", params$accession_id, ignore.case = TRUE)
+target_zip   <- paste0(acc_id_clean, ".zip")
+target_csv   <- paste0(acc_id_clean, ".csv")
+
+# List items in the parameterized Google Drive folder (accepts URL or folder ID)
+folder_items <- googledrive::drive_ls(googledrive::as_id(params$drive_folder))
+zip_match    <- folder_items |> filter(name == target_zip)
+
+if (nrow(zip_match) == 0) {
+  avail_zips <- folder_items$name[grepl("\\.zip$", folder_items$name, ignore.case = TRUE)]
+  stop(
+    "Accession zip '", target_zip, "' not found in Google Drive folder.\n",
+    "Available .zip files: ",
+    if (length(avail_zips) > 0) paste(avail_zips, collapse = ", ") else "None",
+    call. = FALSE
+  )
+}
+
+# If duplicate filenames exist in Drive, take the most recently modified archive
+if (nrow(zip_match) > 1) {
+  mod_times <- purrr::map_chr(zip_match$drive_resource, "modifiedTime", .default = "")
+  zip_match <- zip_match[order(mod_times, decreasing = TRUE), ][1, ]
+}
+
+# Use a short temp filename directly in tempdir() to stay well under Windows MAX_PATH (260 chars)
+dir.create(tempdir(), recursive = TRUE, showWarnings = FALSE)
+tmp_zip <- tempfile(pattern = "acc_", fileext = ".zip")
+
+googledrive::drive_download(file = zip_match[1, ], path = tmp_zip, overwrite = TRUE)
+
+zip_contents <- utils::unzip(tmp_zip, list = TRUE)
+csv_entries  <- zip_contents$Name[
+  grepl("\\.csv$", zip_contents$Name, ignore.case = TRUE) &
+  !grepl("(^|/)__MACOSX/|(^|/)\\._", zip_contents$Name)
+]
+
+if (length(csv_entries) == 0) {
+  unlink(tmp_zip)
+  stop("No CSV file found inside archive: ", target_zip, call. = FALSE)
+}
+
+exact_csv <- csv_entries[tolower(basename(csv_entries)) == tolower(target_csv)]
+csv_in_zip <- if (length(exact_csv) >= 1) {
+  exact_csv[1]
+} else if (length(csv_entries) == 1) {
+  csv_entries[1]
+} else {
+  unlink(tmp_zip)
+  stop(
+    "Multiple CSV files found in '", target_zip, "' and none matched '", target_csv, "': ",
+    paste(csv_entries, collapse = ", "),
+    call. = FALSE
+  )
+}
+
+# Read directly from the zip connection (avoids extracting long filenames to disk)
+sub_raw <- readr::read_csv(
+  unz(tmp_zip, csv_in_zip),
+  guess_max = 100000,
+  show_col_types = FALSE
+)
+
+# Clean up the temporary zip file now that the data is in memory
+unlink(tmp_zip)
+
+sub <- sub_raw |>
+  mutate(
+    Flag        = as.character(Flag),
+    Family      = forcats::fct_na_value_to_level(as.factor(Family), level = "(Missing)"),
+    Depth_num   = clean_num(DepthInMeters),
+    Lat_num     = clean_num(Latitude),
+    Lon_num     = clean_num(Longitude),
+    ObsYear_num = clean_num(ObservationYear)
+  )
+rm(sub_raw)
+
+flagged <- sub |> filter(Flag == "1")
+
+valid_coords <- sub |>
+  filter(
+    !is.na(Lat_num), !is.na(Lon_num),
+    Lat_num >= -90, Lat_num <= 90,
+    Lon_num >= -180, Lon_num <= 180
+  )
+```
+
+```{r schema, cache=FALSE}
+# Download Google Sheet version of DSCRTP schema for reference/validation
+s <- googlesheets4::read_sheet(params$schema_sheet_id)
+```
+
+```{r mapit, include=FALSE, eval=FALSE}
+# Interactive Leaflet QC map (for interactive RStudio inspection)
+leaflet(data = valid_coords) |>
+  addProviderTiles("Esri.OceanBasemap") |>
+  addCircleMarkers(
+    lng = ~Lon_num,
+    lat = ~Lat_num,
+    radius = 5,
+    weight = 0,
+    fillColor = "red",
+    fillOpacity = 0.5,
+    popup = ~paste0(
+      "<b><em>Flag:</em></b> ", Flag, "<br>",
+      "<b><em>Catalog Number:</em></b> ", CatalogNumber, "<br>",
+      "<b><em>Record Type:</em></b> ", RecordType, "<br>",
+      "<b><em>DatasetID:</em></b> ", DatasetID, "<br>",
+      "<b><em>AccessionID:</em></b> ", AccessionID, "<br>",
+      "<b><em>DataProvider:</em></b> ", DataProvider, "<br>",
+      "<b><em>ObservationYear:</em></b> ", ObservationYear, "<br>",
+      "<b><em>Vessel:</em></b> ", Vessel, "<br>",
+      "<b><em>Locality:</em></b> ", Locality, "<br>",
+      "<b><em>Scientific Name:</em></b> ", ScientificName, "<br>",
+      "<b><em>Depth (meters):</em></b> ", DepthInMeters, "<br>",
+      "<b><em>Survey ID:</em></b> ", SurveyID, "<br>",
+      "<b><em>Event ID:</em></b> ", EventID, "<br>",
+      "<b><em>Latitude:</em></b> ", Latitude, "<br>",
+      "<b><em>Longitude:</em></b> ", Longitude, "<br>",
+      "<b><em>Image:</em></b> ", ImageURL
+    )
+  )
+```
+
+# AccessionID:
+*`r params$accession_id`*
+
+# DatasetID: *`r paste(unique(sub$DatasetID), collapse = " | ")`*
+
+Purpose: `r paste(unique(sub$Purpose), collapse = " | ")`
+
+SurveyComments: `r paste(unique(sub$SurveyComments), collapse = " | ")`
+
+- Number of records: *`r nrow(sub)`*
+- Number of records flagged: *`r nrow(flagged)`*
+- Minimum depth: *`r safe_min(sub$Depth_num)`*
+- Maximum depth: *`r safe_max(sub$Depth_num)`*
+- Number of dives or tows recorded: *`r length(unique(sub$EventID[is_valid_char(sub$EventID)]))`*
+- Time frame: *`r safe_min(sub$ObsYear_num)` to `r safe_max(sub$ObsYear_num)`*
+- Number of ImageURL populated: `r sum(is_valid_char(sub$ImageURL))`
+- Number of ImageFilePath populated: `r sum(is_valid_char(sub$ImageFilePath))`
+
+# Citation
+```{r Citation}
+sub |>
+  group_by(Citation) |>
+  summarize(Records = n(), .groups = "drop") |>
+  kable(row.names = FALSE, digits = 2)
+```
+
+# Citation Maker
+```{r CitationMaker, eval=FALSE}
+yr_min <- safe_min(sub$ObsYear_num)
+yr_max <- safe_max(sub$ObsYear_num)
+
+sub$CitationMaker <- paste0(
+  sub$DataProvider, ". Observation date range: ", yr_min, " to ", yr_max, ". ",
+  "Coral or sponge occurrence observations submitted to the NOAA National Database ",
+  "for Deep Sea Corals and Sponges (www.deepseacoraldata.noaa.gov). ",
+  "DSCRTP Dataset ID: ", sub$DatasetID, ". ",
+  "Principal investigator: ", sub$PI, ". ",
+  "Reporter: ", sub$Reporter, ". ",
+  "Database version: ", paste(unique(filt$DatabaseVersion), collapse = " | "), "."
+)
+unique(sub$CitationMaker)
+```
+
+# Web site
+```{r Website}
+sub |>
+  group_by(WebSite) |>
+  summarize(Records = n(), .groups = "drop") |>
+  kable(row.names = FALSE, digits = 2)
+```
+
+# Data Origin
+```{r SourceSummary}
+sum_tbl <- sub |>
+  group_by(DatasetID) |>
+  summarize(
+    DataProvider  = paste(unique(DataProvider), collapse = " | "),
+    PI            = paste(unique(PI), collapse = " | "),
+    Reporter      = paste(unique(Reporter), collapse = " | "),
+    ReporterEmail = paste(unique(ReporterEmail), collapse = " | "),
+    DataContact   = paste(unique(DataContact), collapse = " | "),
+    Records       = n(),
+    .groups       = "drop"
+  )
+
+style_qa_flextable(sum_tbl, num_cols = 7) |>
+  align(j = 1:6, align = "left", part = "all") |>
+  align(j = 7, align = "right", part = "all")
+```
+
+# Static Maps
+## Locator Map
+
+```{r map, fig.width=8, fig.height=4.1, fig.align='center'}
+if (nrow(valid_coords) > 0) {
+  world_map <- ggplot2::map_data("world")
+
+  ggplot(world_map, aes(x = long, y = lat, group = group)) +
+    geom_polygon(fill = "gray80", color = "gray65", linewidth = 0.2) +
+    geom_point(
+      data = valid_coords,
+      aes(x = Lon_num, y = Lat_num),
+      color = "red",
+      size = 2,
+      inherit.aes = FALSE
+    ) +
+    coord_quickmap() +
+    labs(x = "Longitude", y = "Latitude") +
+    theme_bw(base_family = plot_font)
+} else {
+  cat("No valid geographic coordinates available to plot.")
+}
+```
+
+## Area of Interest Map
+
+```{r mapzoomed, fig.width=8, fig.height=4.1, eval=FALSE, fig.align='center'}
+if (nrow(valid_coords) > 0 && requireNamespace("marmap", quietly = TRUE)) {
+  pts_sf <- sf::st_as_sf(valid_coords, coords = c("Lon_num", "Lat_num"), crs = 4326)
+  bb <- sf::st_bbox(pts_sf)
+  zoom <- 2
+
+  cont <- marmap::getNOAA.bathy(
+    lon1 = unname(bb["xmin"]) - zoom,
+    lon2 = unname(bb["xmax"]) + zoom,
+    lat1 = unname(bb["ymin"]) - zoom,
+    lat2 = unname(bb["ymax"]) + zoom,
+    resolution = 2,
+    keep = FALSE,
+    antimeridian = FALSE
+  )
+
+  autoplot(cont, geom = c("raster", "contour")) +
+    scale_fill_gradient2(low = "dodgerblue4", mid = "gainsboro", high = "darkgreen") +
+    geom_point(
+      data = valid_coords,
+      aes(x = Lon_num, y = Lat_num),
+      alpha = 0.5,
+      color = "red",
+      size = 2
+    ) +
+    labs(x = "Longitude", y = "Latitude") +
+    theme_bw(base_family = plot_font)
+}
+```
+
+## 3D Bounding Box
+
+```{r bounding_box}
+if (nrow(valid_coords) > 0) {
+  pts_sf <- sf::st_as_sf(valid_coords, coords = c("Lon_num", "Lat_num"), crs = 4326)
+  bb <- sf::st_bbox(pts_sf)
+
+  bbox_3d <- tibble(
+    Dimension = c("Longitude", "Latitude", "DepthInMeters"),
+    Min = c(unname(bb["xmin"]), unname(bb["ymin"]), safe_min(valid_coords$Depth_num)),
+    Max = c(unname(bb["xmax"]), unname(bb["ymax"]), safe_max(valid_coords$Depth_num))
+  )
+
+  kable(bbox_3d, digits = 5)
+} else {
+  cat("No valid coordinates available to compute 3D bounding box.")
+}
+```
+
+# Expedition Details
+
+```{r source}
+sum_tbl <- sub |>
+  group_by(SurveyID) |>
+  summarize(
+    Vessel            = paste(unique(Vessel), collapse = " | "),
+    VehicleName       = paste(unique(VehicleName), collapse = " | "),
+    SamplingEquipment = paste(unique(SamplingEquipment), collapse = " | "),
+    NavType           = paste(unique(NavType), collapse = " | "),
+    LocationAccuracy  = paste(unique(LocationAccuracy), collapse = " | "),
+    ObservationDates  = paste(unique(ObservationDate), collapse = " | "),
+    Records           = n(),
+    .groups           = "drop"
+  )
+
+style_qa_flextable(sum_tbl, num_cols = 8) |>
+  width(j = 6, width = 1.5) |>
+  width(j = 7, width = 1.5)
+```
+
+# Taxonomy Details
+```{r TaxDetails}
+sum_tbl <- sub |>
+  group_by(IdentifiedBy, RecordType) |>
+  summarize(
+    IdentificationQualifier = paste(unique(IdentificationQualifier), collapse = " | "),
+    Records                 = n(),
+    .groups                 = "drop"
+  ) |>
+  arrange(desc(Records))
+
+style_qa_flextable(sum_tbl, num_cols = 4)
+```
+
+# List of ScientificNames (Coral) - Grouped by Family
+```{r ByScientificName}
+sum_tbl <- sub |>
+  filter(Phylum == "Cnidaria") |>
+  arrange(ScientificName) |>
+  group_by(Family) |>
+  summarize(
+    ScientificName = paste(unique(ScientificName), collapse = " | "),
+    TaxonRank      = paste(unique(TaxonRank), collapse = " | "),
+    UnFlagged      = sum(Flag == "0", na.rm = TRUE),
+    Flagged        = sum(Flag == "1", na.rm = TRUE),
+    FlagReason     = paste(unique(FlagReason[!is.na(FlagReason)]), collapse = " | "),
+    Records        = n(),
+    .groups        = "drop"
+  )
+
+style_qa_flextable(sum_tbl, num_cols = c(4, 5, 7)) |>
+  autofit() |>
+  width(j = 2, width = 2)
+```
+
+# List of ScientificNames (Sponges) - Grouped by Family
+```{r ByScientificNameSponges}
+sum_tbl <- sub |>
+  filter(Phylum == "Porifera") |>
+  arrange(ScientificName) |>
+  group_by(Family) |>
+  summarize(
+    ScientificName = paste(unique(ScientificName), collapse = " | "),
+    TaxonRank      = paste(unique(TaxonRank), collapse = " | "),
+    UnFlagged      = sum(Flag == "0", na.rm = TRUE),
+    Flagged        = sum(Flag == "1", na.rm = TRUE),
+    FlagReason     = paste(unique(FlagReason[!is.na(FlagReason)]), collapse = " | "),
+    Records        = n(),
+    .groups        = "drop"
+  )
+
+style_qa_flextable(sum_tbl, num_cols = c(4, 5, 7)) |>
+  autofit() |>
+  width(j = 2, width = 2)
+```
+
+# Location
+## Localities and EventIDs (Dives/Tows/Hauls)
+```{r Locality}
+sub |>
+  arrange(Locality, EventID) |>
+  group_by(Locality) |>
+  summarize(
+    EventID = paste(unique(EventID), collapse = " | "),
+    n       = n(),
+    .groups = "drop"
+  ) |>
+  arrange(desc(n)) |>
+  kable(row.names = FALSE, digits = 2)
+```
+
+## NavType
+```{r NavType}
+sub |>
+  group_by(NavType) |>
+  summarize(n = n(), .groups = "drop") |>
+  arrange(desc(n)) |>
+  kable(row.names = FALSE, digits = 2)
+```
+
+## LocationAccuracy
+```{r LocationAccuracy}
+sub |>
+  group_by(LocationAccuracy) |>
+  summarize(n = n(), .groups = "drop") |>
+  arrange(desc(n)) |>
+  kable(row.names = FALSE, digits = 2)
+```
+
+## Oceans
+```{r Ocean}
+sub |>
+  group_by(Ocean) |>
+  summarize(n = n(), .groups = "drop") |>
+  arrange(desc(n)) |>
+  kable(row.names = FALSE, digits = 2)
+```
+
+## Countries
+```{r Country}
+sub |>
+  group_by(Country) |>
+  summarize(n = n(), .groups = "drop") |>
+  arrange(desc(n)) |>
+  kable(row.names = FALSE, digits = 2)
+```
+
+## FishCouncilRegion(s)
+```{r FishCouncilRegions}
+sub |>
+  group_by(FishCouncilRegion) |>
+  summarize(n = n(), .groups = "drop") |>
+  arrange(desc(n)) |>
+  kable(row.names = FALSE, digits = 2)
+```
+
+## Marine Eco-Regions of the World
+```{r MEOW}
+sub |>
+  group_by(gisMEOW) |>
+  summarize(n = n(), .groups = "drop") |>
+  arrange(desc(n)) |>
+  kable(row.names = FALSE, digits = 2)
+```
+
+## Large Marine Ecosystem
+```{r LME}
+sub |>
+  group_by(gisLME) |>
+  summarize(n = n(), .groups = "drop") |>
+  arrange(desc(n)) |>
+  kable(row.names = FALSE, digits = 2)
+```
+
+# Size, Abundance, and Condition
+## Individual Count Summary
+Nothing will appear here if no `IndividualCount` values are present.
+
+```{r IndividualCount}
+ind_cnt_df <- sub |>
+  mutate(IndCount_num = clean_num(IndividualCount)) |>
+  filter(!is.na(IndCount_num))
+
+if (nrow(ind_cnt_df) > 0) {
+  ggplot(ind_cnt_df, aes(x = IndCount_num)) +
+    geom_histogram(binwidth = 1, fill = brewer.pal(12, "Paired")[10], color = "white") +
+    ylab("Number of Records") +
+    xlab("IndividualCount") +
+    theme_bw(base_size = 15, base_family = plot_font)
+}
+```
+
+### IndividualCount
+- min: `r safe_min(ind_cnt_df$IndCount_num, digits = 3)`
+- median: `r safe_median(ind_cnt_df$IndCount_num, digits = 3)`
+- max: `r safe_max(ind_cnt_df$IndCount_num, digits = 3)`
+
+## Categorical Abundance Values
+Nothing will appear here if no `CategoricalAbundance` values are present.
+
+```{r CatAbundance}
+sub |>
+  group_by(CategoricalAbundance) |>
+  summarize(n = n(), .groups = "drop") |>
+  arrange(desc(CategoricalAbundance)) |>
+  kable(row.names = FALSE, digits = 2)
+```
+
+## Density Values (per square meter)
+Nothing will appear here if `Density` values are not present.
+
+```{r Density}
+density_df <- sub |>
+  mutate(Density_num = clean_num(Density)) |>
+  filter(!is.na(Density_num))
+
+if (nrow(density_df) > 0) {
+  ggplot(density_df, aes(x = Density_num)) +
+    geom_histogram(binwidth = 0.2, fill = brewer.pal(12, "Paired")[2], color = "white") +
+    ylab("Number of Records") +
+    xlab("Density") +
+    theme_bw(base_size = 15, base_family = plot_font)
+}
+```
+
+## Cover Values (%)
+Arranged in descending order of median `Cover` values. Nothing will appear here if no `Cover` values are present.
+
+```{r PercentCover}
+sub |>
+  mutate(Cover_num = clean_num(Cover)) |>
+  filter(!is.na(Cover_num)) |>
+  group_by(ScientificName) |>
+  summarize(
+    minCover    = min(Cover_num),
+    maxCover    = max(Cover_num),
+    medianCover = median(Cover_num),
+    n           = n(),
+    .groups     = "drop"
+  ) |>
+  arrange(desc(medianCover)) |>
+  kable(row.names = FALSE, digits = 5)
+```
+
+## Minimum and Maximum Size Values by Genus
+This table will be empty if no size values are present.
+
+```{r SizeSummary}
+sub |>
+  filter(is_valid_char(VerbatimSize)) |>
+  mutate(
+    MinSize_num = clean_num(MinimumSize),
+    MaxSize_num = clean_num(MaximumSize)
+  ) |>
+  group_by(Genus) |>
+  summarize(
+    VerbatimSize_values = toString(unique(VerbatimSize)),
+    min.Size            = safe_min(MinSize_num, digits = 2),
+    max.Size            = safe_max(MaxSize_num, digits = 2),
+    n                   = n(),
+    .groups             = "drop"
+  ) |>
+  arrange(desc(Genus)) |>
+  kable(row.names = FALSE, digits = 2)
+```
+
+## Weight Values
+Table will be empty if no weight values are given.
+
+```{r WeightInKg}
+sub |>
+  mutate(Weight_num = clean_num(WeightInKg)) |>
+  filter(!is.na(Weight_num)) |>
+  group_by(WeightInKg = Weight_num) |>
+  summarize(n = n(), .groups = "drop") |>
+  arrange(desc(WeightInKg)) |>
+  kable(row.names = FALSE, digits = 2)
+```
+
+## Condition Values
+```{r Condition}
+sub |>
+  group_by(Condition) |>
+  summarize(n = n(), .groups = "drop") |>
+  arrange(desc(Condition)) |>
+  kable(row.names = FALSE, digits = 2)
+```
+
+# Environment
+
+## Habitat and Substrate
+```{r HabSub}
+hab_tbl <- sub |>
+  group_by(Habitat, Substrate) |>
+  summarize(n = n(), .groups = "drop") |>
+  arrange(desc(n))
+
+# Show combinations > 100 records when large, otherwise show top 25 combinations
+if (any(hab_tbl$n > 100)) {
+  hab_tbl <- hab_tbl |> filter(n > 100)
+} else {
+  hab_tbl <- hab_tbl |> slice_head(n = 25)
+}
+
+kable(hab_tbl, row.names = FALSE, digits = 2)
+```
+
+## Temperature, Salinity, Oxygen
+
+Histogram of Temperature Values (Celsius) (empty if no Temperature values)
+
+```{r TemperatureHisto}
+temp_df <- sub |>
+  mutate(Temp_num = clean_num(Temperature)) |>
+  filter(!is.na(Temp_num))
+
+if (nrow(temp_df) > 0) {
+  ggplot(temp_df, aes(x = Temp_num)) +
+    geom_histogram(binwidth = 0.1, fill = brewer.pal(12, "Paired")[6], color = "white") +
+    ylab("Number of Records") +
+    xlab("Temperature (C)") +
+    theme_bw(base_size = 15, base_family = plot_font)
+}
+```
+
+Histogram of Salinity Values (PSU) (empty if no Salinity values)
+
+```{r SalinityHisto}
+sal_df <- sub |>
+  mutate(Sal_num = clean_num(Salinity)) |>
+  filter(!is.na(Sal_num))
+
+if (nrow(sal_df) > 0) {
+  ggplot(sal_df, aes(x = Sal_num)) +
+    geom_histogram(binwidth = 0.01, fill = brewer.pal(12, "Paired")[2], color = "white") +
+    ylab("Number of Records") +
+    xlab("Salinity (PSU)") +
+    theme_bw(base_size = 15, base_family = plot_font)
+}
+```
+
+Histogram of Oxygen Values (ml/L) (empty if no Oxygen values)
+
+```{r OxygenHisto}
+oxy_df <- sub |>
+  mutate(Oxy_num = clean_num(Oxygen)) |>
+  filter(!is.na(Oxy_num))
+
+if (nrow(oxy_df) > 0) {
+  ggplot(oxy_df, aes(x = Oxy_num, fill = Phylum)) +
+    geom_histogram(binwidth = 0.1) +
+    ylab("Number of Records") +
+    xlab("Oxygen (ml/L)") +
+    scale_fill_brewer(palette = "Paired") +
+    theme_bw(base_size = 15, base_family = plot_font)
+}
+```
+
+## pH Values
+```{r pH}
+sub |>
+  group_by(pH) |>
+  summarize(n = n(), .groups = "drop") |>
+  arrange(desc(pH)) |>
+  kable(row.names = FALSE, digits = 2)
+```
+
+## pHscale Values
+```{r pHscale}
+sub |>
+  group_by(pHscale) |>
+  summarize(n = n(), .groups = "drop") |>
+  arrange(desc(pHscale)) |>
+  kable(row.names = FALSE, digits = 2)
+```
+
+## pCO2 Values
+```{r pHCO2}
+sub |>
+  group_by(pCO2) |>
+  summarize(n = n(), .groups = "drop") |>
+  arrange(desc(pCO2)) |>
+  kable(row.names = FALSE, digits = 2)
+```
+
+## TA Values
+```{r TA}
+sub |>
+  group_by(TA) |>
+  summarize(n = n(), .groups = "drop") |>
+  arrange(desc(TA)) |>
+  kable(row.names = FALSE, digits = 2)
+```
+
+## DIC Values
+```{r DIC}
+sub |>
+  group_by(DIC) |>
+  summarize(n = n(), .groups = "drop") |>
+  arrange(desc(DIC)) |>
+  kable(row.names = FALSE, digits = 2)
+```
+
+# Temporal
+## Observation Time Frame
+`r safe_min(sub$ObsYear_num)` to `r safe_max(sub$ObsYear_num)`
+
+## Observation Dates
+
+Number of ObservationDate values recorded:
+
+```{r obs_date_count}
+obs_date_valid <- sub |> filter(is_valid_char(ObservationDate))
+nrow(obs_date_valid)
+```
+
+ObservationDate values grouped by SurveyID:
+
+```{r obs_date_by_survey}
+obs_date_survey_tbl <- obs_date_valid |>
+  group_by(SurveyID) |>
+  summarize(
+    ObservationDates = paste(unique(ObservationDate), collapse = " | "),
+    n                = n(),
+    .groups          = "drop"
+  )
+
+kable(head(obs_date_survey_tbl, n = 10), row.names = FALSE, digits = 2)
+```
+
+## Observation Time
+
+```{r obs_time_count}
+obs_time_valid <- sub |> filter(is_valid_char(ObservationTime))
+```
+
+Number of ObservationTime values recorded: `r nrow(obs_time_valid)`
+
+View of some of the ObservationTime values:
+
+```{r obs_time_sample}
+obs_time_sample_tbl <- obs_time_valid |>
+  group_by(ObservationTime) |>
+  summarize(n = n(), .groups = "drop")
+
+kable(head(obs_time_sample_tbl, n = 10), row.names = FALSE, digits = 2)
+```
+
+## Modified Dates
+```{r Modified}
+sub |>
+  group_by(Modified) |>
+  summarize(n = n(), .groups = "drop") |>
+  arrange(desc(Modified)) |>
+  kable(row.names = FALSE, digits = 2)
+```
+
+## Entry Dates
+```{r EntryDate}
+sub |>
+  group_by(EntryDate) |>
+  summarize(n = n(), .groups = "drop") |>
+  arrange(desc(EntryDate)) |>
+  kable(row.names = FALSE, digits = 2)
+```
+
+## Entry Update
+```{r EntryUpdate}
+sub |>
+  group_by(EntryUpdate) |>
+  summarize(n = n(), .groups = "drop") |>
+  arrange(desc(EntryUpdate)) |>
+  kable(row.names = FALSE, digits = 2)
+```
+
+# Flagged Records
+```{r Flags_and_CatalogNumbers}
+sub |>
+  filter(Flag == "1") |>
+  group_by(FlagReason) |>
+  summarize(
+    taxa    = paste(unique(ScientificName), collapse = " | "),
+    n       = n(),
+    .groups = "drop"
+  ) |>
+  arrange(desc(n)) |>
+  kable(row.names = FALSE, digits = 2)
+```
+
+# Depth
+- Minimum Depth: `r safe_min(sub$Depth_num)`
+- Median Depth: `r safe_median(sub$Depth_num)`
+- Maximum Depth: `r safe_max(sub$Depth_num)`
+
+## Histogram of Depth Distribution
+```{r Coral_Depth_Summary_Boxplots}
+sub_unflagged_depth <- sub |>
+  filter(Flag == "0", !is.na(Depth_num), Depth_num >= 0, Depth_num <= 7000)
+
+if (nrow(sub_unflagged_depth) > 0) {
+  upper_lim <- max(c(ceiling(max(sub_unflagged_depth$Depth_num) / 100) * 100, 100))
+
+  ggplot(sub_unflagged_depth, aes(x = Depth_num, fill = Phylum)) +
+    geom_histogram(alpha = 0.6, bins = 30) +
+    scale_x_reverse(limits = c(upper_lim, 0)) +
+    coord_flip() +
+    ylab("Number of Records") +
+    xlab("DepthInMeters") +
+    scale_fill_brewer(palette = "Paired") +
+    theme_bw(base_size = 15, base_family = plot_font)
+} else {
+  cat("No unflagged depth values between 0 and 7,000 m available to plot.")
+}
+```
+
+# DepthCheck
+
+```{r Depth_Check}
+percrm      <- params$crm_threshold
+perother    <- params$other_threshold
+shallow_cut <- params$shallow_threshold
+
+qa_cols <- c(
+  "CatalogNumber", "DatasetID", "SampleID", "TrackingID", "ScientificName",
+  "Locality", "DepthInMeters", "gisEtopoDepth", "gisGEBCODepth", "gisCRMDepth",
+  "MinimumDepthInMeters", "MaximumDepthInMeters", "NavType", "LocationAccuracy",
+  "LocationComments", "Flag", "FlagReason", "SurveyID", "Vessel", "VehicleName",
+  "ObservationYear", "Latitude", "Longitude",
+  "Depth_num", "CRM_num", "Etopo_num", "GEBCO_num"
+)
+
+sub_depth_qa <- sub |>
+  mutate(
+    CRM_num        = clean_num(gisCRMDepth),
+    Etopo_num      = clean_num(gisEtopoDepth),
+    GEBCO_num      = clean_num(gisGEBCODepth),
+    CRMDepthDiff   = if_else(!is.na(Depth_num) & !is.na(CRM_num) & CRM_num != 0,
+                             abs(Depth_num - CRM_num) / abs(CRM_num) * 100, NA_real_),
+    EtopoDepthDiff = if_else(!is.na(Depth_num) & !is.na(Etopo_num) & Etopo_num != 0,
+                             abs(Depth_num - Etopo_num) / abs(Etopo_num) * 100, NA_real_),
+    GEBCODepthDiff = if_else(!is.na(Depth_num) & !is.na(GEBCO_num) & GEBCO_num != 0,
+                             abs(Depth_num - GEBCO_num) / abs(GEBCO_num) * 100, NA_real_)
+  )
+
+crm <- sub_depth_qa |>
+  filter(!is.na(CRMDepthDiff), CRMDepthDiff > percrm) |>
+  select(any_of(qa_cols))
+
+etopo <- sub_depth_qa |>
+  filter(!is.na(EtopoDepthDiff), EtopoDepthDiff > perother) |>
+  select(any_of(qa_cols))
+
+gebco <- sub_depth_qa |>
+  filter(!is.na(GEBCODepthDiff), GEBCODepthDiff > perother) |>
+  select(any_of(qa_cols))
+
+depth <- sub_depth_qa |>
+  filter(is.na(Depth_num) | Depth_num < shallow_cut) |>
+  select(any_of(qa_cols))
+
+# Combined de-duplicated table of all depth discrepancies
+dx <- bind_rows(crm, etopo, gebco, depth) |> distinct()
+
+plot_depth_comparison <- function(df, y_col, y_label, ref_line = 50) {
+  plot_df <- df |> filter(!is.na(Depth_num), !is.na(.data[[y_col]]))
+  if (nrow(plot_df) == 0) {
+    return(invisible(NULL))
+  }
+  ggplot(plot_df, aes(x = Depth_num, y = .data[[y_col]])) +
+    geom_point(aes(shape = factor(Flag)), size = 2) +
+    scale_shape_manual(values = c("0" = 1, "1" = 4), name = "Flag") +
+    geom_vline(xintercept = ref_line) +
+    geom_hline(yintercept = ref_line) +
+    geom_abline(slope = 1, intercept = 0, color = "gray60") +
+    labs(x = "DepthInMeters", y = y_label) +
+    theme_bw(base_size = 15, base_family = plot_font)
+}
+```
+
+## Depth Summary by ScientificName (Corals)
+Table is sorted by median depth in ascending order.
+
+```{r DepthSumByScientificNameCorals}
+sub |>
+  filter(Phylum == "Cnidaria", !is.na(Depth_num)) |>
+  group_by(ScientificName) |>
+  summarize(
+    min.Depth    = min(Depth_num),
+    median.Depth = median(Depth_num),
+    max.Depth    = max(Depth_num),
+    n            = n(),
+    .groups      = "drop"
+  ) |>
+  arrange(median.Depth) |>
+  kable(row.names = FALSE, digits = 0)
+```
+
+## Depth Summary by ScientificName (Sponges)
+Table is sorted in alphabetical order.
+
+```{r DepthSumByScientificNameSponges}
+sub |>
+  filter(Phylum == "Porifera", !is.na(Depth_num)) |>
+  group_by(ScientificName) |>
+  summarize(
+    min.Depth    = min(Depth_num),
+    median.Depth = median(Depth_num),
+    max.Depth    = max(Depth_num),
+    n            = n(),
+    .groups      = "drop"
+  ) |>
+  arrange(ScientificName) |>
+  kable(row.names = FALSE, digits = 0)
+```
+
+## Points > `r percrm` percent different than Coastal Relief Model
+Figure will not show points if none meet the criteria.
+
+```{r Depth_CRM}
+plot_depth_comparison(crm, "CRM_num", "gisCRMDepth", ref_line = 50)
+```
+
+```{r crmtable, eval=FALSE}
+crm |>
+  select(
+    CatalogNumber,
+    Scientific_Name = ScientificName,
+    Depth           = DepthInMeters,
+    Etopo           = gisEtopoDepth,
+    GEBCO           = gisGEBCODepth,
+    CRM             = gisCRMDepth,
+    Flagged         = Flag
+  ) |>
+  arrange(desc(Flagged)) |>
+  kable(row.names = FALSE, digits = 2)
+```
+
+## Points > `r perother` percent different than ETOPO1
+Figure will not show points if none meet the criteria.
+
+```{r Depth_ETOPO}
+plot_depth_comparison(etopo, "Etopo_num", "gisEtopoDepth", ref_line = 50)
+```
+
+```{r etopotable, eval=FALSE}
+etopo |>
+  select(
+    CatalogNumber,
+    Scientific_Name = ScientificName,
+    Depth           = DepthInMeters,
+    Etopo           = gisEtopoDepth,
+    GEBCO           = gisGEBCODepth,
+    CRM             = gisCRMDepth,
+    Flagged         = Flag
+  ) |>
+  arrange(desc(Flagged)) |>
+  kable(row.names = FALSE, digits = 2)
+```
+
+## Points > `r perother` percent different than GEBCO
+Figure will not show points if none meet the criteria.
+
+```{r Depth_GEBCO}
+plot_depth_comparison(gebco, "GEBCO_num", "gisGEBCODepth", ref_line = 50)
+```
+
+```{r gebcotable, eval=FALSE}
+gebco |>
+  select(
+    CatalogNumber,
+    Scientific_Name = ScientificName,
+    Depth           = DepthInMeters,
+    Etopo           = gisEtopoDepth,
+    GEBCO           = gisGEBCODepth,
+    CRM             = gisCRMDepth,
+    Flagged         = Flag
+  ) |>
+  arrange(desc(Flagged)) |>
+  kable(row.names = FALSE, digits = 2)
+```
+
+## Points < `r shallow_cut`m depth
+Figure will not show points if none meet the criteria.
+
+```{r Depth_Shallow}
+plot_depth_comparison(depth, "GEBCO_num", "gisGEBCODepth", ref_line = shallow_cut)
+```
+
+## Table of Points < `r shallow_cut`m depth
+Nothing will show here if criteria is not met.
+
+```{r shallowtable}
+if (nrow(depth) > 0) {
+  depth |>
+    select(
+      CatalogNumber,
+      Scientific_Name = ScientificName,
+      Depth           = DepthInMeters,
+      Etopo           = gisEtopoDepth,
+      GEBCO           = gisGEBCODepth,
+      CRM             = gisCRMDepth
+    ) |>
+    arrange(desc(suppressWarnings(as.numeric(Depth)))) |>
+    kable(row.names = FALSE, digits = 2)
+}
+```
+
+# Standardized Variable Checks
+
+```{r standardized_table_checks}
+diff_str <- function(col_name) {
+  vals <- setdiff(unique(sub[[col_name]]), unique(filt[[col_name]]))
+  vals <- vals[!is.na(vals)]
+  if (length(vals) == 0) "None" else paste(vals, collapse = " | ")
+}
+
+Vessel_diff                  <- diff_str("Vessel")
+VehicleName_diff             <- diff_str("VehicleName")
+PI_diff                      <- diff_str("PI")
+PIAffiliation_diff           <- diff_str("PIAffiliation")
+Repository_diff              <- diff_str("Repository")
+IdentifiedBy_diff            <- diff_str("IdentifiedBy")
+IdentificationQualifier_diff <- diff_str("IdentificationQualifier")
+DataProvider_diff            <- diff_str("DataProvider")
+DatasetID_diff               <- diff_str("DatasetID")
+SurveyID_diff                <- diff_str("SurveyID")
+```
+
+If a name appears below (other than `None`), it does not match an existing unflagged National Database entry and either needs to be standardized or represents a new value.
+
+- Vessel: **`r Vessel_diff`**
+- VehicleName: **`r VehicleName_diff`**
+- PI: **`r PI_diff`**
+- PIAffiliation: **`r PIAffiliation_diff`**
+- Repository: **`r Repository_diff`**
+- IdentifiedBy: **`r IdentifiedBy_diff`**
+- IdentificationQualifier: **`r IdentificationQualifier_diff`**
+- DataProvider: **`r DataProvider_diff`**
+- DatasetID: **`r DatasetID_diff`**
+- SurveyID: **`r SurveyID_diff`**
+
+# Compare our current holdings for the same 'Vessel'
+
+```{r standardized_SurveyID_check}
+filt |>
+  filter(Vessel %in% unique(sub$Vessel)) |>
+  group_by(Vessel) |>
+  summarize(
+    SurveyIDs     = paste(unique(SurveyID), collapse = " | "),
+    DatasetIDs    = paste(unique(DatasetID), collapse = " | "),
+    DataProviders = paste(unique(DataProvider), collapse = " | "),
+    Repository    = paste(unique(Repository), collapse = " | "),
+    PIs           = paste(unique(PI), collapse = " | "),
+    DataContacts  = paste(unique(DataContact), collapse = " | "),
+    .groups       = "drop"
+  ) |>
+  kable(row.names = FALSE, digits = 2)
+```
