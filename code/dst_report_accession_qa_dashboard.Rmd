@@ -21,8 +21,7 @@ knitr::opts_chunk$set(
   warning = FALSE,
   fig.width = 7,
   fig.height = 3.5,
-  dpi = 300,
-  fig.align = "left"
+  dpi = 300
 )
 ```
 
@@ -53,6 +52,15 @@ available_fonts <- tryCatch(
   error = function(e) character(0)
 )
 plot_font <- if ("Cambria" %in% available_fonts) "Cambria" else "serif"
+
+# Global flextable defaults for clean, uniform Word (.docx) output
+set_flextable_defaults(
+  font.family = plot_font,
+  font.size = 7,
+  table.layout = "autofit",
+  na_str = "NA",
+  nan_str = "NA"
+)
 ```
 
 ```{r helpers}
@@ -65,6 +73,39 @@ is_valid_char <- function(x) {
 clean_num <- function(x, sentinel = -999) {
   val <- suppressWarnings(as.numeric(as.character(x)))
   ifelse(is.na(val) | val == sentinel, NA_real_, val)
+}
+
+clean_obs_date <- function(x) {
+  if (inherits(x, "Date")) return(x)
+  if (inherits(x, "POSIXt")) return(as.Date(x))
+  x_chr <- trimws(as.character(x))
+  x_chr[!is_valid_char(x_chr)] <- NA_character_
+  # Strip trailing timestamps if present (e.g., "2025-06-14T12:30:00Z" or "2025-06-14 12:30:00")
+  x_date_part <- sub("[T ].*$", "", x_chr)
+  suppressWarnings(
+    lubridate::parse_date_time(
+      x_date_part,
+      orders = c("Ymd", "mdY", "dmY", "Ybd", "dbY"),
+      exact = FALSE,
+      quiet = TRUE
+    ) |> as.Date()
+  )
+}
+
+format_timeframe <- function(dates, years = NULL) {
+  valid_dates <- dates[!is.na(dates)]
+  if (length(valid_dates) > 0) {
+    d_min <- format(min(valid_dates), "%Y-%m-%d")
+    d_max <- format(max(valid_dates), "%Y-%m-%d")
+    return(if (d_min == d_max) d_min else paste0(d_min, " to ", d_max))
+  }
+  valid_years <- years[!is.na(years)]
+  if (length(valid_years) > 0) {
+    y_min <- min(valid_years)
+    y_max <- max(valid_years)
+    return(if (y_min == y_max) paste0(y_min, " (ObservationYear; no valid ObservationDate)") else paste0(y_min, " to ", y_max, " (ObservationYear; no valid ObservationDate)"))
+  }
+  "NA"
 }
 
 safe_min <- function(x, digits = NULL) {
@@ -88,20 +129,92 @@ safe_max <- function(x, digits = NULL) {
   if (!is.null(digits)) round(res, digits) else res
 }
 
-style_qa_flextable <- function(df, num_cols = NULL) {
+# Standardized QA table formatter for Word (.docx) output
+style_qa_flextable <- function(df, int_cols = NULL, dec_cols = NULL, digits = 2, fit_page = TRUE) {
+  if (nrow(df) == 0) {
+    empty_df <- as.data.frame(
+      matrix("No matching records", nrow = 1, ncol = ncol(df)),
+      stringsAsFactors = FALSE
+    )
+    names(empty_df) <- names(df)
+    ft <- flextable(empty_df) |>
+      theme_zebra() |>
+      merge_at(i = 1, j = seq_len(ncol(df)), part = "body") |>
+      italic(i = 1, part = "body") |>
+      font(fontname = plot_font, part = "all") |>
+      fontsize(size = 7, part = "all") |>
+      bold(part = "header") |>
+      align(align = "left", part = "header") |>
+      align(i = 1, align = "center", part = "body") |>
+      valign(valign = "top", part = "all") |>
+      padding(padding.top = 2.5, padding.bottom = 2.5, padding.left = 4, padding.right = 4, part = "all")
+    if (fit_page) {
+      ft <- fit_to_width(ft, max_width = 6.5)
+    }
+    return(ft)
+  }
+
+  col_names <- names(df)
+  is_num_col <- vapply(df, is.numeric, logical(1))
+  is_int_like <- vapply(df, function(x) {
+    if (!is.numeric(x)) return(FALSE)
+    vals <- x[!is.na(x)]
+    is.integer(x) || (length(vals) > 0 && all(vals == trunc(vals)))
+  }, logical(1))
+
+  resolve_cols <- function(cols) {
+    if (is.null(cols)) return(character(0))
+    if (is.numeric(cols)) col_names[cols] else intersect(as.character(cols), col_names)
+  }
+
+  # Auto-detect integer count columns vs continuous decimal columns when not specified
+  if (is.null(int_cols) && is.null(dec_cols)) {
+    int_names <- col_names[is_num_col & (is_int_like | col_names %in% c("Records", "n", "UnFlagged", "Flagged"))]
+    dec_names <- setdiff(col_names[is_num_col], int_names)
+  } else {
+    int_names <- resolve_cols(int_cols)
+    dec_names <- resolve_cols(dec_cols)
+    other_num <- setdiff(col_names[is_num_col], union(int_names, dec_names))
+    int_names <- union(int_names, other_num[is_int_like[other_num]])
+    dec_names <- union(dec_names, setdiff(other_num, int_names))
+  }
+
+  num_all <- union(int_names, dec_names)
+  char_names <- setdiff(col_names, num_all)
+
   ft <- flextable(df) |>
     theme_zebra() |>
-    font(fontname = "Cambria", part = "all") |>
-    fontsize(size = 7, part = "all")
+    font(fontname = plot_font, part = "all") |>
+    fontsize(size = 7, part = "all") |>
+    bold(part = "header") |>
+    valign(valign = "top", part = "all") |>
+    padding(padding.top = 2.5, padding.bottom = 2.5, padding.left = 4, padding.right = 4, part = "all")
 
-  if (!is.null(num_cols)) {
-    ft <- colformat_num(ft, j = num_cols, digits = 0, big.mark = ",", na_str = "NA")
+  if (length(char_names) > 0) {
+    ft <- colformat_char(ft, j = char_names, na_str = "NA") |>
+      align(j = char_names, align = "left", part = "all")
   }
+
+  if (length(int_names) > 0) {
+    ft <- colformat_double(ft, j = int_names, digits = 0, big.mark = ",", na_str = "NA") |>
+      align(j = int_names, align = "right", part = "all")
+  }
+
+  if (length(dec_names) > 0) {
+    ft <- colformat_double(ft, j = dec_names, digits = digits, big.mark = ",", na_str = "NA") |>
+      align(j = dec_names, align = "right", part = "all")
+  }
+
+  ft <- autofit(ft)
+  if (fit_page) {
+    ft <- fit_to_width(ft, max_width = 6.5)
+  }
+
   ft
 }
 ```
 
-```{r load_NDB, cache=TRUE, cache.lazy=FALSE}
+```{r load_NDB, cache=F, cache.lazy=FALSE, results='hide', eval=F}
 source('dst_tool_load_current_ndb.R')
 ```
 
@@ -171,6 +284,30 @@ sub_raw <- readr::read_csv(
 # Clean up the temporary zip file now that the data is in memory
 unlink(tmp_zip)
 
+# Repair non-UTF-8 bytes (e.g., Windows-1252 smart quotes/en-dashes from Excel)
+# and strip control characters that break OpenXML / knitr wide-string conversion
+sanitize_utf8 <- function(x) {
+  x <- as.character(x)
+  bad <- !is.na(x) & !validUTF8(x)
+  if (any(bad)) {
+    repaired <- iconv(x[bad], from = "Windows-1252", to = "UTF-8")
+    still_bad <- is.na(repaired) | !validUTF8(repaired)
+    if (any(still_bad)) {
+      repaired[still_bad] <- iconv(x[bad][still_bad], from = "", to = "UTF-8", sub = "?")
+    }
+    x[bad] <- repaired
+  }
+  enc2utf8(gsub("[\\x00-\\x08\\x0B\\x0C\\x0E-\\x1F]", " ", x, perl = TRUE))
+}
+
+# Also coerce all-NA logical columns from blank CSV fields to character so downstream
+# flextable/string operations receive consistent character vectors
+sub_raw <- sub_raw |>
+  mutate(
+    across(where(is.character), sanitize_utf8),
+    across(where(~ is.logical(.x) && all(is.na(.x))), as.character)
+  )
+
 sub <- sub_raw |>
   mutate(
     Flag        = as.character(Flag),
@@ -178,9 +315,12 @@ sub <- sub_raw |>
     Depth_num   = clean_num(DepthInMeters),
     Lat_num     = clean_num(Latitude),
     Lon_num     = clean_num(Longitude),
-    ObsYear_num = clean_num(ObservationYear)
+    ObsYear_num = clean_num(ObservationYear),
+    ObsDate_dt  = clean_obs_date(ObservationDate)
   )
 rm(sub_raw)
+
+obs_timeframe <- format_timeframe(sub$ObsDate_dt, sub$ObsYear_num)
 
 flagged <- sub |> filter(Flag == "1")
 
@@ -243,7 +383,7 @@ SurveyComments: `r paste(unique(sub$SurveyComments), collapse = " | ")`
 - Minimum depth: *`r safe_min(sub$Depth_num)`*
 - Maximum depth: *`r safe_max(sub$Depth_num)`*
 - Number of dives or tows recorded: *`r length(unique(sub$EventID[is_valid_char(sub$EventID)]))`*
-- Time frame: *`r safe_min(sub$ObsYear_num)` to `r safe_max(sub$ObsYear_num)`*
+- Time frame (ObservationDate): *`r obs_timeframe`*
 - Number of ImageURL populated: `r sum(is_valid_char(sub$ImageURL))`
 - Number of ImageFilePath populated: `r sum(is_valid_char(sub$ImageFilePath))`
 
@@ -252,22 +392,24 @@ SurveyComments: `r paste(unique(sub$SurveyComments), collapse = " | ")`
 sub |>
   group_by(Citation) |>
   summarize(Records = n(), .groups = "drop") |>
-  kable(row.names = FALSE, digits = 2)
+  style_qa_flextable()
 ```
 
 # Citation Maker
-```{r CitationMaker, eval=FALSE}
+```{r CitationMaker, eval=T}
 yr_min <- safe_min(sub$ObsYear_num)
 yr_max <- safe_max(sub$ObsYear_num)
+date_min <- safe_min(sub$ObsDate_dt)
+date_max <- safe_max(sub$ObsDate_dt)
 
 sub$CitationMaker <- paste0(
-  sub$DataProvider, ". Observation date range: ", yr_min, " to ", yr_max, ". ",
-  "Coral or sponge occurrence observations submitted to the NOAA National Database ",
+  sub$DataProvider, ". Observation date range: ", date_min, " to ", date_max, ". ",
+  "Biological occurrence observations submitted to NOAA's National Database ",
   "for Deep Sea Corals and Sponges (www.deepseacoraldata.noaa.gov). ",
-  "DSCRTP Dataset ID: ", sub$DatasetID, ". ",
-  "Principal investigator: ", sub$PI, ". ",
-  "Reporter: ", sub$Reporter, ". ",
-  "Database version: ", paste(unique(filt$DatabaseVersion), collapse = " | "), "."
+  "DSCRTP dataset ID: ", sub$DatasetID, ". ",
+  "Principal investigator(s): ", sub$PI, ". ",
+  "Reporter: ", sub$Reporter, ". ", 
+  "Database version: [format as YYYYMMDD-x, see DatabaseVersion field]", "."
 )
 unique(sub$CitationMaker)
 ```
@@ -277,7 +419,7 @@ unique(sub$CitationMaker)
 sub |>
   group_by(WebSite) |>
   summarize(Records = n(), .groups = "drop") |>
-  kable(row.names = FALSE, digits = 2)
+  style_qa_flextable()
 ```
 
 # Data Origin
@@ -287,6 +429,7 @@ sum_tbl <- sub |>
   summarize(
     DataProvider  = paste(unique(DataProvider), collapse = " | "),
     PI            = paste(unique(PI), collapse = " | "),
+    PIAffiliation = paste(unique(PIAffiliation), collapse = " | "),
     Reporter      = paste(unique(Reporter), collapse = " | "),
     ReporterEmail = paste(unique(ReporterEmail), collapse = " | "),
     DataContact   = paste(unique(DataContact), collapse = " | "),
@@ -294,15 +437,13 @@ sum_tbl <- sub |>
     .groups       = "drop"
   )
 
-style_qa_flextable(sum_tbl, num_cols = 7) |>
-  align(j = 1:6, align = "left", part = "all") |>
-  align(j = 7, align = "right", part = "all")
+style_qa_flextable(sum_tbl, int_cols = "Records")
 ```
 
 # Static Maps
 ## Locator Map
 
-```{r map, fig.width=8, fig.height=4.1, fig.align='center'}
+```{r map, fig.width=8, fig.height=4.1}
 if (nrow(valid_coords) > 0) {
   world_map <- ggplot2::map_data("world")
 
@@ -325,33 +466,167 @@ if (nrow(valid_coords) > 0) {
 
 ## Area of Interest Map
 
-```{r mapzoomed, fig.width=8, fig.height=4.1, eval=FALSE, fig.align='center'}
-if (nrow(valid_coords) > 0 && requireNamespace("marmap", quietly = TRUE)) {
-  pts_sf <- sf::st_as_sf(valid_coords, coords = c("Lon_num", "Lat_num"), crs = 4326)
-  bb <- sf::st_bbox(pts_sf)
-  zoom <- 2
+```{r mapzoomed, fig.width=8, fig.height=4.3, eval=TRUE}
+if (nrow(valid_coords) > 0) {
+  # Detect antimeridian-crossing datasets (e.g., Western/Central Pacific cruises)
+  lon_raw <- valid_coords$Lon_num
+  lon_360 <- ifelse(lon_raw < 0, lon_raw + 360, lon_raw)
+  crosses_dateline <- (diff(range(lon_raw)) > 180) &&
+    (diff(range(lon_360)) < diff(range(lon_raw)))
 
-  cont <- marmap::getNOAA.bathy(
-    lon1 = unname(bb["xmin"]) - zoom,
-    lon2 = unname(bb["xmax"]) + zoom,
-    lat1 = unname(bb["ymin"]) - zoom,
-    lat2 = unname(bb["ymax"]) + zoom,
-    resolution = 2,
-    keep = FALSE,
-    antimeridian = FALSE
+  plot_pts <- valid_coords |>
+    mutate(
+      lon_plot    = if (crosses_dateline) ifelse(Lon_num < 0, Lon_num + 360, Lon_num) else Lon_num,
+      flag_status = if_else(Flag == "1", "Flagged", "Unflagged", missing = "Unflagged")
+    ) |>
+    # Draw unflagged first so flagged QA outliers stay visible on top
+    arrange(flag_status == "Flagged")
+
+  lon_rng <- range(plot_pts$lon_plot)
+  lat_rng <- range(plot_pts$Lat_num)
+
+  # Dynamic padding (15% of extent, minimum 0.5 deg for single-dive accessions)
+  pad_lon <- max(0.5, diff(lon_rng) * 0.15)
+  pad_lat <- max(0.5, diff(lat_rng) * 0.15)
+
+  lat1 <- max(-89.9, lat_rng[1] - pad_lat)
+  lat2 <- min(89.9,  lat_rng[2] + pad_lat)
+
+  if (crosses_dateline) {
+    xlim_plot <- c(max(0, lon_rng[1] - pad_lon), min(360, lon_rng[2] + pad_lon))
+    use_antimeridian <- xlim_plot[1] < 180 && xlim_plot[2] > 180
+    # marmap expects [-180, 180] bounds even when antimeridian = TRUE
+    bathy_lon1 <- if (xlim_plot[1] > 180) xlim_plot[1] - 360 else xlim_plot[1]
+    bathy_lon2 <- if (xlim_plot[2] > 180) xlim_plot[2] - 360 else xlim_plot[2]
+  } else {
+    xlim_plot <- c(max(-180, lon_rng[1] - pad_lon), min(180, lon_rng[2] + pad_lon))
+    use_antimeridian <- FALSE
+    bathy_lon1 <- xlim_plot[1]
+    bathy_lon2 <- xlim_plot[2]
+  }
+
+  # Scale ETOPO resolution (arc-minutes) to spatial extent so downloads stay fast and sharp
+  max_span <- max(diff(xlim_plot), lat2 - lat1)
+  bathy_res <- dplyr::case_when(
+    max_span <= 5  ~ 1,
+    max_span <= 20 ~ 2,
+    max_span <= 50 ~ 4,
+    TRUE           ~ 10
   )
 
-  autoplot(cont, geom = c("raster", "contour")) +
-    scale_fill_gradient2(low = "dodgerblue4", mid = "gainsboro", high = "darkgreen") +
+  # Query NOAA bathymetry safely so server timeouts do not abort batch rendering
+  cont <- if (requireNamespace("marmap", quietly = TRUE)) {
+    tryCatch(
+      suppressMessages(
+        marmap::getNOAA.bathy(
+          lon1 = bathy_lon1,
+          lon2 = bathy_lon2,
+          lat1 = lat1,
+          lat2 = lat2,
+          resolution = bathy_res,
+          keep = FALSE,
+          antimeridian = use_antimeridian
+        )
+      ),
+      error = function(e) NULL
+    )
+  } else {
+    NULL
+  }
+
+  point_layers <- list(
     geom_point(
-      data = valid_coords,
-      aes(x = Lon_num, y = Lat_num),
-      alpha = 0.5,
-      color = "red",
-      size = 2
-    ) +
-    labs(x = "Longitude", y = "Latitude") +
-    theme_bw(base_family = plot_font)
+      data = plot_pts,
+      aes(x = lon_plot, y = Lat_num, fill = flag_status, shape = flag_status),
+      color = "grey15",
+      stroke = 0.35,
+      size = 2.3,
+      alpha = 0.85,
+      inherit.aes = FALSE
+    ),
+    scale_shape_manual(
+      values = c("Unflagged" = 21, "Flagged" = 24),
+      name = "QA Status"
+    ),
+    scale_fill_manual(
+      values = c("Unflagged" = "#e41a1c", "Flagged" = "#ffd92f"),
+      name = "QA Status"
+    )
+  )
+
+  if (!is.null(cont)) {
+    # Convert bathy matrix directly to regular grid (avoids autoplot S3 dispatch issues)
+    lon_vals <- as.numeric(rownames(cont))
+    lat_vals <- as.numeric(colnames(cont))
+    bathy_df <- expand.grid(
+      lon = seq(min(lon_vals), max(lon_vals), length.out = length(lon_vals)),
+      lat = seq(min(lat_vals), max(lat_vals), length.out = length(lat_vals))
+    )
+    bathy_df$elev    <- as.vector(cont)
+    bathy_df$depth_m <- ifelse(bathy_df$elev <= 0, -bathy_df$elev, NA_real_)
+
+    ggplot(bathy_df, aes(x = lon, y = lat)) +
+      geom_raster(aes(fill = depth_m), interpolate = TRUE) +
+      scale_fill_gradientn(
+        colours = c("#deebf7", "#9ecae1", "#4292c6", "#08519c", "#08306b"),
+        na.value = "grey82",
+        name = "Depth (m)"
+      ) +
+      # Subtle shelf/slope/abyssal isobaths + crisp 0 m coastline
+      geom_contour(
+        aes(z = elev),
+        breaks = c(-200, -500, -1000, -2000, -3000, -4000, -5000),
+        color = "white",
+        alpha = 0.28,
+        linewidth = 0.2
+      ) +
+      geom_contour(
+        aes(z = elev),
+        breaks = 0,
+        color = "grey35",
+        linewidth = 0.4
+      ) +
+      # Plot points using color/shape so fill scale stays dedicated to bathymetry
+      geom_point(
+        data = plot_pts,
+        aes(x = lon_plot, y = Lat_num, color = flag_status, shape = flag_status),
+        size = 2.2,
+        alpha = 0.85,
+        stroke = 0.7,
+        inherit.aes = FALSE
+      ) +
+      scale_color_manual(
+        values = c("Unflagged" = "#e41a1c", "Flagged" = "#ffd92f"),
+        name = "QA Status"
+      ) +
+      scale_shape_manual(
+        values = c("Unflagged" = 16, "Flagged" = 17),
+        name = "QA Status"
+      ) +
+      coord_quickmap(xlim = xlim_plot, ylim = c(lat1, lat2), expand = FALSE) +
+      labs(x = "Longitude", y = "Latitude") +
+      theme_bw(base_family = plot_font) +
+      theme(
+        panel.background = element_rect(fill = "grey82"),
+        legend.key.height = grid::unit(0.45, "cm")
+      )
+  } else {
+    # Fallback coastline map if marmap is missing or NOAA's ERDDAP server is unreachable
+    fallback_map <- ggplot2::map_data(if (use_antimeridian) "world2" else "world")
+
+    ggplot(fallback_map, aes(x = long, y = lat, group = group)) +
+      geom_polygon(fill = "grey82", color = "grey55", linewidth = 0.25) +
+      point_layers +
+      coord_quickmap(xlim = xlim_plot, ylim = c(lat1, lat2), expand = FALSE) +
+      labs(
+        x = "Longitude",
+        y = "Latitude",
+        caption = "Note: NOAA bathymetry service unavailable; displaying coastline fallback."
+      ) +
+      theme_bw(base_family = plot_font)
+  }
+} else {
+  cat("No valid geographic coordinates available to plot.")
 }
 ```
 
@@ -368,7 +643,7 @@ if (nrow(valid_coords) > 0) {
     Max = c(unname(bb["xmax"]), unname(bb["ymax"]), safe_max(valid_coords$Depth_num))
   )
 
-  kable(bbox_3d, digits = 5)
+  style_qa_flextable(bbox_3d, dec_cols = c("Min", "Max"), digits = 5)
 } else {
   cat("No valid coordinates available to compute 3D bounding box.")
 }
@@ -390,9 +665,9 @@ sum_tbl <- sub |>
     .groups           = "drop"
   )
 
-style_qa_flextable(sum_tbl, num_cols = 8) |>
-  width(j = 6, width = 1.5) |>
-  width(j = 7, width = 1.5)
+style_qa_flextable(sum_tbl, int_cols = "Records", fit_page = FALSE) |>
+  width(j = c("LocationAccuracy", "ObservationDates"), width = 1.5) |>
+  fit_to_width(max_width = 6.5)
 ```
 
 # Taxonomy Details
@@ -401,15 +676,16 @@ sum_tbl <- sub |>
   group_by(IdentifiedBy, RecordType) |>
   summarize(
     IdentificationQualifier = paste(unique(IdentificationQualifier), collapse = " | "),
+    IdentificationVerificationStatus = paste(unique(IdentificationVerificationStatus), collapse = " | "),
     Records                 = n(),
     .groups                 = "drop"
   ) |>
   arrange(desc(Records))
 
-style_qa_flextable(sum_tbl, num_cols = 4)
+style_qa_flextable(sum_tbl, int_cols = "Records")
 ```
 
-# List of ScientificNames (Coral) - Grouped by Family
+## List of ScientificNames (Coral) - Grouped by Family
 ```{r ByScientificName}
 sum_tbl <- sub |>
   filter(Phylum == "Cnidaria") |>
@@ -425,12 +701,16 @@ sum_tbl <- sub |>
     .groups        = "drop"
   )
 
-style_qa_flextable(sum_tbl, num_cols = c(4, 5, 7)) |>
-  autofit() |>
-  width(j = 2, width = 2)
+style_qa_flextable(
+  sum_tbl,
+  int_cols = c("UnFlagged", "Flagged", "Records"),
+  fit_page = FALSE
+) |>
+  width(j = "ScientificName", width = 2) |>
+  fit_to_width(max_width = 6.5)
 ```
 
-# List of ScientificNames (Sponges) - Grouped by Family
+## List of ScientificNames (Sponges) - Grouped by Family
 ```{r ByScientificNameSponges}
 sum_tbl <- sub |>
   filter(Phylum == "Porifera") |>
@@ -446,9 +726,38 @@ sum_tbl <- sub |>
     .groups        = "drop"
   )
 
-style_qa_flextable(sum_tbl, num_cols = c(4, 5, 7)) |>
-  autofit() |>
-  width(j = 2, width = 2)
+style_qa_flextable(
+  sum_tbl,
+  int_cols = c("UnFlagged", "Flagged", "Records"),
+  fit_page = FALSE
+) |>
+  width(j = "ScientificName", width = 2) |>
+  fit_to_width(max_width = 6.5)
+```
+
+## List of ScientificNames (Fish) - Grouped by Family
+```{r ByScientificNameFish}
+sum_tbl <- sub |>
+  filter(Phylum == "Chordata") |>
+  arrange(ScientificName) |>
+  group_by(Family) |>
+  summarize(
+    ScientificName = paste(unique(ScientificName), collapse = " | "),
+    TaxonRank      = paste(unique(TaxonRank), collapse = " | "),
+    UnFlagged      = sum(Flag == "0", na.rm = TRUE),
+    Flagged        = sum(Flag == "1", na.rm = TRUE),
+    FlagReason     = paste(unique(FlagReason[!is.na(FlagReason)]), collapse = " | "),
+    Records        = n(),
+    .groups        = "drop"
+  )
+
+style_qa_flextable(
+  sum_tbl,
+  int_cols = c("UnFlagged", "Flagged", "Records"),
+  fit_page = FALSE
+) |>
+  width(j = "ScientificName", width = 2) |>
+  fit_to_width(max_width = 6.5)
 ```
 
 # Location
@@ -459,74 +768,74 @@ sub |>
   group_by(Locality) |>
   summarize(
     EventID = paste(unique(EventID), collapse = " | "),
-    n       = n(),
+    Records = n(),
     .groups = "drop"
   ) |>
-  arrange(desc(n)) |>
-  kable(row.names = FALSE, digits = 2)
+  arrange(desc(Records)) |>
+  style_qa_flextable()
 ```
 
 ## NavType
 ```{r NavType}
 sub |>
   group_by(NavType) |>
-  summarize(n = n(), .groups = "drop") |>
-  arrange(desc(n)) |>
-  kable(row.names = FALSE, digits = 2)
+  summarize(Records = n(), .groups = "drop") |>
+  arrange(desc(Records)) |>
+  style_qa_flextable()
 ```
 
 ## LocationAccuracy
 ```{r LocationAccuracy}
 sub |>
   group_by(LocationAccuracy) |>
-  summarize(n = n(), .groups = "drop") |>
-  arrange(desc(n)) |>
-  kable(row.names = FALSE, digits = 2)
+  summarize(Records = n(), .groups = "drop") |>
+  arrange(desc(Records)) |>
+  style_qa_flextable()
 ```
 
 ## Oceans
 ```{r Ocean}
 sub |>
   group_by(Ocean) |>
-  summarize(n = n(), .groups = "drop") |>
-  arrange(desc(n)) |>
-  kable(row.names = FALSE, digits = 2)
+  summarize(Records = n(), .groups = "drop") |>
+  arrange(desc(Records)) |>
+  style_qa_flextable()
 ```
 
 ## Countries
 ```{r Country}
 sub |>
   group_by(Country) |>
-  summarize(n = n(), .groups = "drop") |>
-  arrange(desc(n)) |>
-  kable(row.names = FALSE, digits = 2)
+  summarize(Records = n(), .groups = "drop") |>
+  arrange(desc(Records)) |>
+  style_qa_flextable()
 ```
 
 ## FishCouncilRegion(s)
 ```{r FishCouncilRegions}
 sub |>
   group_by(FishCouncilRegion) |>
-  summarize(n = n(), .groups = "drop") |>
-  arrange(desc(n)) |>
-  kable(row.names = FALSE, digits = 2)
+  summarize(Records = n(), .groups = "drop") |>
+  arrange(desc(Records)) |>
+  style_qa_flextable()
 ```
 
 ## Marine Eco-Regions of the World
 ```{r MEOW}
 sub |>
   group_by(gisMEOW) |>
-  summarize(n = n(), .groups = "drop") |>
-  arrange(desc(n)) |>
-  kable(row.names = FALSE, digits = 2)
+  summarize(Records = n(), .groups = "drop") |>
+  arrange(desc(Records)) |>
+  style_qa_flextable()
 ```
 
 ## Large Marine Ecosystem
 ```{r LME}
 sub |>
   group_by(gisLME) |>
-  summarize(n = n(), .groups = "drop") |>
-  arrange(desc(n)) |>
-  kable(row.names = FALSE, digits = 2)
+  summarize(Records = n(), .groups = "drop") |>
+  arrange(desc(Records)) |>
+  style_qa_flextable()
 ```
 
 # Size, Abundance, and Condition
@@ -553,14 +862,12 @@ if (nrow(ind_cnt_df) > 0) {
 - max: `r safe_max(ind_cnt_df$IndCount_num, digits = 3)`
 
 ## Categorical Abundance Values
-Nothing will appear here if no `CategoricalAbundance` values are present.
-
 ```{r CatAbundance}
 sub |>
   group_by(CategoricalAbundance) |>
-  summarize(n = n(), .groups = "drop") |>
+  summarize(Records = n(), .groups = "drop") |>
   arrange(desc(CategoricalAbundance)) |>
-  kable(row.names = FALSE, digits = 2)
+  style_qa_flextable()
 ```
 
 ## Density Values (per square meter)
@@ -581,7 +888,7 @@ if (nrow(density_df) > 0) {
 ```
 
 ## Cover Values (%)
-Arranged in descending order of median `Cover` values. Nothing will appear here if no `Cover` values are present.
+Arranged in descending order of median `Cover` values.
 
 ```{r PercentCover}
 sub |>
@@ -592,16 +899,18 @@ sub |>
     minCover    = min(Cover_num),
     maxCover    = max(Cover_num),
     medianCover = median(Cover_num),
-    n           = n(),
+    Records     = n(),
     .groups     = "drop"
   ) |>
   arrange(desc(medianCover)) |>
-  kable(row.names = FALSE, digits = 5)
+  style_qa_flextable(
+    int_cols = "Records",
+    dec_cols = c("minCover", "maxCover", "medianCover"),
+    digits = 5
+  )
 ```
 
 ## Minimum and Maximum Size Values by Genus
-This table will be empty if no size values are present.
-
 ```{r SizeSummary}
 sub |>
   filter(is_valid_char(VerbatimSize)) |>
@@ -614,33 +923,35 @@ sub |>
     VerbatimSize_values = toString(unique(VerbatimSize)),
     min.Size            = safe_min(MinSize_num, digits = 2),
     max.Size            = safe_max(MaxSize_num, digits = 2),
-    n                   = n(),
+    Records             = n(),
     .groups             = "drop"
   ) |>
   arrange(desc(Genus)) |>
-  kable(row.names = FALSE, digits = 2)
+  style_qa_flextable(
+    int_cols = "Records",
+    dec_cols = c("min.Size", "max.Size"),
+    digits = 2
+  )
 ```
 
 ## Weight Values
-Table will be empty if no weight values are given.
-
 ```{r WeightInKg}
 sub |>
   mutate(Weight_num = clean_num(WeightInKg)) |>
   filter(!is.na(Weight_num)) |>
   group_by(WeightInKg = Weight_num) |>
-  summarize(n = n(), .groups = "drop") |>
+  summarize(Records = n(), .groups = "drop") |>
   arrange(desc(WeightInKg)) |>
-  kable(row.names = FALSE, digits = 2)
+  style_qa_flextable(int_cols = "Records", dec_cols = "WeightInKg", digits = 2)
 ```
 
 ## Condition Values
 ```{r Condition}
 sub |>
   group_by(Condition) |>
-  summarize(n = n(), .groups = "drop") |>
+  summarize(Records = n(), .groups = "drop") |>
   arrange(desc(Condition)) |>
-  kable(row.names = FALSE, digits = 2)
+  style_qa_flextable()
 ```
 
 # Environment
@@ -649,17 +960,17 @@ sub |>
 ```{r HabSub}
 hab_tbl <- sub |>
   group_by(Habitat, Substrate) |>
-  summarize(n = n(), .groups = "drop") |>
-  arrange(desc(n))
+  summarize(Records = n(), .groups = "drop") |>
+  arrange(desc(Records))
 
 # Show combinations > 100 records when large, otherwise show top 25 combinations
-if (any(hab_tbl$n > 100)) {
-  hab_tbl <- hab_tbl |> filter(n > 100)
+if (any(hab_tbl$Records > 100)) {
+  hab_tbl <- hab_tbl |> filter(Records > 100)
 } else {
   hab_tbl <- hab_tbl |> slice_head(n = 25)
 }
 
-kable(hab_tbl, row.names = FALSE, digits = 2)
+style_qa_flextable(hab_tbl, int_cols = "Records")
 ```
 
 ## Temperature, Salinity, Oxygen
@@ -717,59 +1028,59 @@ if (nrow(oxy_df) > 0) {
 ```{r pH}
 sub |>
   group_by(pH) |>
-  summarize(n = n(), .groups = "drop") |>
+  summarize(Records = n(), .groups = "drop") |>
   arrange(desc(pH)) |>
-  kable(row.names = FALSE, digits = 2)
+  style_qa_flextable(int_cols = "Records")
 ```
 
 ## pHscale Values
 ```{r pHscale}
 sub |>
   group_by(pHscale) |>
-  summarize(n = n(), .groups = "drop") |>
+  summarize(Records = n(), .groups = "drop") |>
   arrange(desc(pHscale)) |>
-  kable(row.names = FALSE, digits = 2)
+  style_qa_flextable(int_cols = "Records")
 ```
 
 ## pCO2 Values
 ```{r pHCO2}
 sub |>
   group_by(pCO2) |>
-  summarize(n = n(), .groups = "drop") |>
+  summarize(Records = n(), .groups = "drop") |>
   arrange(desc(pCO2)) |>
-  kable(row.names = FALSE, digits = 2)
+  style_qa_flextable(int_cols = "Records")
 ```
 
 ## TA Values
 ```{r TA}
 sub |>
   group_by(TA) |>
-  summarize(n = n(), .groups = "drop") |>
+  summarize(Records = n(), .groups = "drop") |>
   arrange(desc(TA)) |>
-  kable(row.names = FALSE, digits = 2)
+  style_qa_flextable(int_cols = "Records")
 ```
 
 ## DIC Values
 ```{r DIC}
 sub |>
   group_by(DIC) |>
-  summarize(n = n(), .groups = "drop") |>
+  summarize(Records = n(), .groups = "drop") |>
   arrange(desc(DIC)) |>
-  kable(row.names = FALSE, digits = 2)
+  style_qa_flextable(int_cols = "Records")
 ```
 
 # Temporal
 ## Observation Time Frame
-`r safe_min(sub$ObsYear_num)` to `r safe_max(sub$ObsYear_num)`
+- By `ObservationDate`: *`r obs_timeframe`*
+- By `ObservationYear`: *`r safe_min(sub$ObsYear_num)` to `r safe_max(sub$ObsYear_num)`*
 
 ## Observation Dates
 
-Number of ObservationDate values recorded:
-
 ```{r obs_date_count}
 obs_date_valid <- sub |> filter(is_valid_char(ObservationDate))
-nrow(obs_date_valid)
 ```
+
+Number of ObservationDate values recorded: `r nrow(obs_date_valid)`
 
 ObservationDate values grouped by SurveyID:
 
@@ -778,11 +1089,11 @@ obs_date_survey_tbl <- obs_date_valid |>
   group_by(SurveyID) |>
   summarize(
     ObservationDates = paste(unique(ObservationDate), collapse = " | "),
-    n                = n(),
+    Records          = n(),
     .groups          = "drop"
   )
 
-kable(head(obs_date_survey_tbl, n = 10), row.names = FALSE, digits = 2)
+style_qa_flextable(head(obs_date_survey_tbl, n = 10), int_cols = "Records")
 ```
 
 ## Observation Time
@@ -798,36 +1109,36 @@ View of some of the ObservationTime values:
 ```{r obs_time_sample}
 obs_time_sample_tbl <- obs_time_valid |>
   group_by(ObservationTime) |>
-  summarize(n = n(), .groups = "drop")
+  summarize(Records = n(), .groups = "drop")
 
-kable(head(obs_time_sample_tbl, n = 10), row.names = FALSE, digits = 2)
+style_qa_flextable(head(obs_time_sample_tbl, n = 10), int_cols = "Records")
 ```
 
 ## Modified Dates
 ```{r Modified}
 sub |>
   group_by(Modified) |>
-  summarize(n = n(), .groups = "drop") |>
+  summarize(Records = n(), .groups = "drop") |>
   arrange(desc(Modified)) |>
-  kable(row.names = FALSE, digits = 2)
+  style_qa_flextable(int_cols = "Records")
 ```
 
 ## Entry Dates
 ```{r EntryDate}
 sub |>
   group_by(EntryDate) |>
-  summarize(n = n(), .groups = "drop") |>
+  summarize(Records = n(), .groups = "drop") |>
   arrange(desc(EntryDate)) |>
-  kable(row.names = FALSE, digits = 2)
+  style_qa_flextable(int_cols = "Records")
 ```
 
 ## Entry Update
 ```{r EntryUpdate}
 sub |>
   group_by(EntryUpdate) |>
-  summarize(n = n(), .groups = "drop") |>
+  summarize(Records = n(), .groups = "drop") |>
   arrange(desc(EntryUpdate)) |>
-  kable(row.names = FALSE, digits = 2)
+  style_qa_flextable(int_cols = "Records")
 ```
 
 # Flagged Records
@@ -836,12 +1147,12 @@ sub |>
   filter(Flag == "1") |>
   group_by(FlagReason) |>
   summarize(
-    taxa    = paste(unique(ScientificName), collapse = " | "),
-    n       = n(),
+    Taxa    = paste(unique(ScientificName), collapse = " | "),
+    Records = n(),
     .groups = "drop"
   ) |>
-  arrange(desc(n)) |>
-  kable(row.names = FALSE, digits = 2)
+  arrange(desc(Records)) |>
+  style_qa_flextable(int_cols = "Records")
 ```
 
 # Depth
@@ -945,11 +1256,11 @@ sub |>
     min.Depth    = min(Depth_num),
     median.Depth = median(Depth_num),
     max.Depth    = max(Depth_num),
-    n            = n(),
+    Records      = n(),
     .groups      = "drop"
   ) |>
   arrange(median.Depth) |>
-  kable(row.names = FALSE, digits = 0)
+  style_qa_flextable(int_cols = c("min.Depth", "median.Depth", "max.Depth", "Records"))
 ```
 
 ## Depth Summary by ScientificName (Sponges)
@@ -963,11 +1274,29 @@ sub |>
     min.Depth    = min(Depth_num),
     median.Depth = median(Depth_num),
     max.Depth    = max(Depth_num),
-    n            = n(),
+    Records      = n(),
     .groups      = "drop"
   ) |>
   arrange(ScientificName) |>
-  kable(row.names = FALSE, digits = 0)
+  style_qa_flextable(int_cols = c("min.Depth", "median.Depth", "max.Depth", "Records"))
+```
+
+## Depth Summary by ScientificName (Fish)
+Table is sorted in alphabetical order.
+
+```{r DepthSumByScientificNameFish}
+sub |>
+  filter(Phylum == "Chordata", !is.na(Depth_num)) |>
+  group_by(ScientificName) |>
+  summarize(
+    min.Depth    = min(Depth_num),
+    median.Depth = median(Depth_num),
+    max.Depth    = max(Depth_num),
+    Records      = n(),
+    .groups      = "drop"
+  ) |>
+  arrange(ScientificName) |>
+  style_qa_flextable(int_cols = c("min.Depth", "median.Depth", "max.Depth", "Records"))
 ```
 
 ## Points > `r percrm` percent different than Coastal Relief Model
@@ -982,14 +1311,14 @@ crm |>
   select(
     CatalogNumber,
     Scientific_Name = ScientificName,
-    Depth           = DepthInMeters,
-    Etopo           = gisEtopoDepth,
-    GEBCO           = gisGEBCODepth,
-    CRM             = gisCRMDepth,
+    Depth           = Depth_num,
+    Etopo           = Etopo_num,
+    GEBCO           = GEBCO_num,
+    CRM             = CRM_num,
     Flagged         = Flag
   ) |>
   arrange(desc(Flagged)) |>
-  kable(row.names = FALSE, digits = 2)
+  style_qa_flextable(dec_cols = c("Depth", "Etopo", "GEBCO", "CRM"), digits = 2)
 ```
 
 ## Points > `r perother` percent different than ETOPO1
@@ -1004,14 +1333,14 @@ etopo |>
   select(
     CatalogNumber,
     Scientific_Name = ScientificName,
-    Depth           = DepthInMeters,
-    Etopo           = gisEtopoDepth,
-    GEBCO           = gisGEBCODepth,
-    CRM             = gisCRMDepth,
+    Depth           = Depth_num,
+    Etopo           = Etopo_num,
+    GEBCO           = GEBCO_num,
+    CRM             = CRM_num,
     Flagged         = Flag
   ) |>
   arrange(desc(Flagged)) |>
-  kable(row.names = FALSE, digits = 2)
+  style_qa_flextable(dec_cols = c("Depth", "Etopo", "GEBCO", "CRM"), digits = 2)
 ```
 
 ## Points > `r perother` percent different than GEBCO
@@ -1026,14 +1355,14 @@ gebco |>
   select(
     CatalogNumber,
     Scientific_Name = ScientificName,
-    Depth           = DepthInMeters,
-    Etopo           = gisEtopoDepth,
-    GEBCO           = gisGEBCODepth,
-    CRM             = gisCRMDepth,
+    Depth           = Depth_num,
+    Etopo           = Etopo_num,
+    GEBCO           = GEBCO_num,
+    CRM             = CRM_num,
     Flagged         = Flag
   ) |>
   arrange(desc(Flagged)) |>
-  kable(row.names = FALSE, digits = 2)
+  style_qa_flextable(dec_cols = c("Depth", "Etopo", "GEBCO", "CRM"), digits = 2)
 ```
 
 ## Points < `r shallow_cut`m depth
@@ -1044,72 +1373,98 @@ plot_depth_comparison(depth, "GEBCO_num", "gisGEBCODepth", ref_line = shallow_cu
 ```
 
 ## Table of Points < `r shallow_cut`m depth
-Nothing will show here if criteria is not met.
-
 ```{r shallowtable}
-if (nrow(depth) > 0) {
-  depth |>
-    select(
-      CatalogNumber,
-      Scientific_Name = ScientificName,
-      Depth           = DepthInMeters,
-      Etopo           = gisEtopoDepth,
-      GEBCO           = gisGEBCODepth,
-      CRM             = gisCRMDepth
-    ) |>
-    arrange(desc(suppressWarnings(as.numeric(Depth)))) |>
-    kable(row.names = FALSE, digits = 2)
-}
+depth |>
+  select(
+    CatalogNumber,
+    Scientific_Name = ScientificName,
+    Depth           = Depth_num,
+    Etopo           = Etopo_num,
+    GEBCO           = GEBCO_num,
+    CRM             = CRM_num
+  ) |>
+  arrange(desc(Depth)) |>
+  style_qa_flextable(dec_cols = c("Depth", "Etopo", "GEBCO", "CRM"), digits = 2)
 ```
 
 # Standardized Variable Checks
 
 ```{r standardized_table_checks}
-diff_str <- function(col_name) {
-  vals <- setdiff(unique(sub[[col_name]]), unique(filt[[col_name]]))
-  vals <- vals[!is.na(vals)]
-  if (length(vals) == 0) "None" else paste(vals, collapse = " | ")
+std_vars <- c(
+  "Vessel", "VehicleName", "PI", "PIAffiliation", "Repository",
+  "IdentifiedBy", "IdentificationQualifier", "DataProvider",
+  "DatasetID", "SurveyID"
+)
+
+check_std_var <- function(col_name) {
+  sub_vals <- if (col_name %in% names(sub)) {
+    vals <- as.character(sub[[col_name]])
+    unique(vals[is_valid_char(vals)])
+  } else {
+    character(0)
+  }
+
+  filt_vals <- if (exists("filt") && col_name %in% names(filt)) {
+    vals <- as.character(filt[[col_name]])
+    unique(vals[is_valid_char(vals)])
+  } else {
+    character(0)
+  }
+
+  unmatched <- setdiff(sub_vals, filt_vals)
+
+  tibble(
+    Field              = col_name,
+    Status             = if (length(unmatched) == 0) "Matched" else "New / Non-Matching",
+    UnmatchedCount     = length(unmatched),
+    UnmatchedValues    = if (length(unmatched) == 0) "None" else paste(unmatched, collapse = " | "),
+    AccessionValues    = if (length(sub_vals) == 0) "None" else paste(sub_vals, collapse = " | ")
+  )
 }
 
-Vessel_diff                  <- diff_str("Vessel")
-VehicleName_diff             <- diff_str("VehicleName")
-PI_diff                      <- diff_str("PI")
-PIAffiliation_diff           <- diff_str("PIAffiliation")
-Repository_diff              <- diff_str("Repository")
-IdentifiedBy_diff            <- diff_str("IdentifiedBy")
-IdentificationQualifier_diff <- diff_str("IdentificationQualifier")
-DataProvider_diff            <- diff_str("DataProvider")
-DatasetID_diff               <- diff_str("DatasetID")
-SurveyID_diff                <- diff_str("SurveyID")
+std_check_tbl <- purrr::map_dfr(std_vars, check_std_var) |>
+  arrange(desc(UnmatchedCount), Field)
+
+style_qa_flextable(
+  std_check_tbl,
+  int_cols = "UnmatchedCount",
+  fit_page = FALSE
+) |>
+  width(j = c("UnmatchedValues", "AccessionValues"), width = 1.8) |>
+  fit_to_width(max_width = 6.5)
 ```
 
-If a name appears below (other than `None`), it does not match an existing unflagged National Database entry and either needs to be standardized or represents a new value.
+# Existing National Database Holdings by Vessel
 
-- Vessel: **`r Vessel_diff`**
-- VehicleName: **`r VehicleName_diff`**
-- PI: **`r PI_diff`**
-- PIAffiliation: **`r PIAffiliation_diff`**
-- Repository: **`r Repository_diff`**
-- IdentifiedBy: **`r IdentifiedBy_diff`**
-- IdentificationQualifier: **`r IdentificationQualifier_diff`**
-- DataProvider: **`r DataProvider_diff`**
-- DatasetID: **`r DatasetID_diff`**
-- SurveyID: **`r SurveyID_diff`**
-
-# Compare our current holdings for the same 'Vessel'
+For any `Vessel` present in this accession, the table below summarizes existing records in the National Database (`filt`) to help verify whether `SurveyID`, `DatasetID`, `DataProvider`, or `Repository` align with prior submissions from that platform.
 
 ```{r standardized_SurveyID_check}
-filt |>
-  filter(Vessel %in% unique(sub$Vessel)) |>
-  group_by(Vessel) |>
-  summarize(
-    SurveyIDs     = paste(unique(SurveyID), collapse = " | "),
-    DatasetIDs    = paste(unique(DatasetID), collapse = " | "),
-    DataProviders = paste(unique(DataProvider), collapse = " | "),
-    Repository    = paste(unique(Repository), collapse = " | "),
-    PIs           = paste(unique(PI), collapse = " | "),
-    DataContacts  = paste(unique(DataContact), collapse = " | "),
-    .groups       = "drop"
-  ) |>
-  kable(row.names = FALSE, digits = 2)
+sub_vessels <- if ("Vessel" %in% names(sub)) {
+  v <- as.character(sub$Vessel)
+  unique(v[is_valid_char(v)])
+} else {
+  character(0)
+}
+
+vessel_holdings_tbl <- if (exists("filt") && length(sub_vessels) > 0) {
+  filt |>
+    filter(as.character(Vessel) %in% sub_vessels) |>
+    group_by(Vessel) |>
+    summarize(
+      SurveyIDs     = paste(unique(SurveyID[is_valid_char(SurveyID)]), collapse = " | "),
+      DatasetIDs    = paste(unique(DatasetID[is_valid_char(DatasetID)]), collapse = " | "),
+      DataProviders = paste(unique(DataProvider[is_valid_char(DataProvider)]), collapse = " | "),
+      Repository    = paste(unique(Repository[is_valid_char(Repository)]), collapse = " | "),
+      PIs           = paste(unique(PI[is_valid_char(PI)]), collapse = " | "),
+      DataContacts  = paste(unique(DataContact[is_valid_char(DataContact)]), collapse = " | "),
+      Records       = n(),
+      .groups       = "drop"
+    ) |>
+    arrange(Vessel)
+} else {
+  tibble()
+}
+
+style_qa_flextable(vessel_holdings_tbl, int_cols = "Records")
 ```
+

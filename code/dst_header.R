@@ -19,4 +19,4 @@ redmine_link <- paste(redmine_path, issuenumber, sep = '')
 ##### packages #####
 library(tidyverse)
 
-##### run
+##### paramters #####

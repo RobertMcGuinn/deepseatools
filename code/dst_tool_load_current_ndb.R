@@ -61,8 +61,8 @@ rm(indata)
 # rm(list=setdiff(ls(), c("filt")))
 
 ##### write version to console #####
-print(unique(filt$DatabaseVersion))
-print(dim(filt))
+message(unique(filt$DatabaseVersion))
+message(dim(filt))
 
 ##### check for any missing VernacularNameCategory #####
 filt %>% filter(is.na(VernacularNameCategory) == T) %>%

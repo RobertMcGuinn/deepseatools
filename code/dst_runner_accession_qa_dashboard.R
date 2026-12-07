@@ -17,9 +17,12 @@ secrets_dir <- normalizePath(".secrets", mustWork = FALSE)
 gs4_auth(cache = secrets_dir, email = auth_email)
 drive_auth(cache = secrets_dir, email = auth_email)
 
-##### Render & Upload (set parameters first) #####
-acc_id       <- "20261201-2_NOAA_EX2502_2025_161400"
-drive_folder <- "https://drive.google.com/drive/folders/1fA6NR803-Wls0piTpjudG_bKOty-VD4B"
+##### Parameters #####
+qa_env <- new.env(parent = globalenv())
+
+## change the accession ID and the 'current' drive folder
+acc_id       <- "20261203-1_MCMI_Benthic_Survey_161548"
+drive_folder <- "https://drive.google.com/drive/folders/18UPfTung60-Q2Lld-yo2EaQTIZ8CwaLD"
 
 report_path <- rmarkdown::render(
   input       = "code/dst_report_accession_qa_dashboard.Rmd",
@@ -29,7 +32,7 @@ report_path <- rmarkdown::render(
     accession_id = acc_id,
     drive_folder = drive_folder
   ),
-  envir       = new.env(parent = globalenv())
+  envir       = qa_env
 )
 
 ##### Push finished report to Google Drive #####

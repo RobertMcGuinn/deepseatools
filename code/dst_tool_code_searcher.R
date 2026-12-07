@@ -3,7 +3,7 @@ library(tidyverse)
 
 ##### find file #####
 ## manual: edit string for x
-x <- 'accession'
+x <- 'dst_'
 path <- 'C:/rworking/deepseatools/code'
 files<-list.files(path,
                   pattern=x,
@@ -15,7 +15,7 @@ files
 ##### choose and open #####
 ## manual input required: pick the number
 ## or number you want from the list presented
-y <- c(9)
+y <- c(36)
 this <- files[y]
 file.edit(this)
 
@@ -119,4 +119,3 @@ View(find_in_files(x))
 source('code/dst_tool_load_current_ndb.R')
 
 
-paste("DataProvider: ", x$DataProvider, "Depth: ", x$DepthInMeters, "Locality: ", x$Locality, "ObservationDate: ", x$ObservationDate, "SurveyID: ", x$SurveyID, "DatasetID: ",x$DatasetID, "ScientificName: ", x$ScientificName, "PI: ", x$PI, "PI Affliliation: ",x$PIAffiliation, sep = ' | ')
