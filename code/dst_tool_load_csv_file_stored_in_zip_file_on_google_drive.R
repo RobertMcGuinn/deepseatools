@@ -4,8 +4,8 @@
 ## purpose:load a CSV file stored inside a zip file on Google Drive
 
 ##### parameters #####
-accession_id <- "20261203-2_OET_NA176_161545"
-drive_folder <- "https://drive.google.com/drive/folders/10Sg_GNYiErFFvLZoxUwCJo4WPvXJG41T"
+accession_id <- "20261203-1_MCMI_Benthic_Survey_161548"
+drive_folder <- "https://drive.google.com/drive/folders/18UPfTung60-Q2Lld-yo2EaQTIZ8CwaLD"
 
 ##### packages #####
 library(tidyverse)
