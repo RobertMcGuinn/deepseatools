@@ -15,9 +15,9 @@ github_link <- paste(github_path, filename, sep = '')
 library(dplyr)
 library(tidyr)
 
-##### paramters #####
-field <- "IdentificationQualifier"
-dataset <- "MCMI_Benthic_Survey"
+##### parameters #####
+field <- "ObservationYear"
+dataset <- "SNRS"
 
 ##### create comparison table #####
 list(filt = filt, sub = sub) %>%
@@ -29,4 +29,4 @@ list(filt = filt, sub = sub) %>%
   bind_rows(.id = "source") %>%
   count(source, .data[[field]]) %>%
   pivot_wider(names_from = source, values_from = n, values_fill = 0) %>%
-  print()
+  print(n=50)
