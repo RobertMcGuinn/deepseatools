@@ -12,6 +12,15 @@ library(ggplot2)
 library(h3jsr)
 options(stringsAsFactors = FALSE)
 
+##### linkage #####
+current_file <- rstudioapi::getSourceEditorContext()$path
+filename <- basename(current_file)
+print(filename)
+github_path <- 'https://github.com/RobertMcGuinn/deepseatools/blob/master/code/'
+github_link <- paste(github_path, filename, sep = '')
+# browseURL(github_link)
+
+
 ##### load ndb #####
 source('c:/rworking/deepseatools/code/mod_load_current_ndb.R')
 

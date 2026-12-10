@@ -14,6 +14,15 @@ options(stringsAsFactors = FALSE)
 library(Hmisc)
 
 
+
+
+current_file <- rstudioapi::getSourceEditorContext()$path
+filename <- basename(current_file)
+print(filename)
+github_path <- 'https://github.com/RobertMcGuinn/deepseatools/blob/master/code/'
+github_link <- paste(github_path, filename, sep = '')
+# browseURL(github_link)
+
 ##### lat/long point to sfc_point #####
 bth <- sf::st_sfc(sf::st_point(c(153.023503, -27.468920)), crs = 4326)
 
